@@ -1,3 +1,4 @@
+import { domains, ips } from './fixtures/dat.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import dgram from 'node:dgram';
@@ -175,11 +176,11 @@ describe('xray_binary_validation', {
 		return runUcodeJson(ucode, `${prelude}\nprintf('%J', asset_filename(${JSON.stringify(url)}));\n`);
 	}
 
-	function checkWithXray(config, assetFiles = []) {
+	function checkWithXray(config, assetFiles = {}) {
 		const dir = mkdtempSync(join(tmpdir(), 'zarap-xray-'));
 		try {
-			for (const name of assetFiles)
-				writeFileSync(join(dir, name), '', 'utf8');
+			for (const [name, data] of Object.entries(assetFiles))
+				writeFileSync(join(dir, name), data);
 			// Write using the exact basename of CONFIG_TMP (e.g. .xray.tmp.json)
 			// so a bad extension regression fails here just like on the router.
 			const cfgPath = join(dir, configTmpName);
@@ -281,14 +282,26 @@ describe('xray_binary_validation', {
 		checkWithXray(config);
 	});
 
+	test('multiple categories from shared domain and IP sources pass Xray routing and DNS checks', () => {
+		const rulesets = [
+			{ tag: 'rs_1', url: 'https://example.test/domains.dat', kind: 'geosite' },
+			{ tag: 'rs_2', url: 'https://example.test/ips.dat', kind: 'geoip' }
+		];
+		const config = generate([OUT_1], [
+			{ rule_sets: ['rs_1:youtube', 'rs_1:openai', 'rs_2:telegram'], target: 'out_1' },
+			{ rule_sets: ['rs_1:openai'], target: 'block' }
+		], 'direct', { rulesets, resolveAll: true });
+		checkWithXray(config, { [assetFile(rulesets[0].url)]: domains, [assetFile(rulesets[1].url)]: ips });
+	});
+
 	test('dry-run validate with skip_assets passes xray run -test without .dat files on disk', () => {
 		const geosite = assetFile('https://example.org/geosite.dat');
 		const config = generate(
 			[OUT_1],
-			[{ domains: ['example.com'], rule_sets: ['rs_1'], target: 'out_1' }],
+			[{ domains: ['example.com'], rule_sets: ['rs_1:youtube'], target: 'out_1' }],
 			'direct',
 			{
-				rulesets: [{ tag: 'rs_1', url: 'https://example.org/geosite.dat', kind: 'geosite', category: 'youtube' }],
+				rulesets: [{ tag: 'rs_1', url: 'https://example.org/geosite.dat', kind: 'geosite' }],
 				rulesetDetour: 'out_1',
 				resolveAll: true,
 				bootstrap: 'https://1.1.1.1/dns-query',

@@ -30,7 +30,7 @@ describe('resolve_failure', { skip: !ucode && 'no ucode interpreter available' }
 	function scan(log) {
 		return runUcodeJson(
 			ucode,
-			`function capture(command) { return { code: 0, output: ${JSON.stringify(log)} }; }\n${body}\nprintf('%J', recent_failures());\n`
+			`${body}\nprintf('%J', recent_failures(${JSON.stringify(log)}));\n`
 		);
 	}
 

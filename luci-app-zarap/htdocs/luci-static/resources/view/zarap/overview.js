@@ -10,6 +10,7 @@ const callApply = rpc.declare({ object: 'zarap', method: 'apply', params: [ 'ena
 const callRestart = rpc.declare({ object: 'zarap', method: 'restart' });
 const callStop = rpc.declare({ object: 'zarap', method: 'stop' });
 const callLogs = rpc.declare({ object: 'zarap', method: 'logs' });
+const callInspectRuleset = rpc.declare({ object: 'zarap', method: 'inspect_ruleset', params: [ 'url', 'kind', 'outbounds', 'ruleset_detour', 'bootstrap_dns' ] });
 const callRefreshRulesets = rpc.declare({ object: 'zarap', method: 'refresh_rulesets' });
 const callUpdates = rpc.declare({ object: 'zarap', method: 'updates', params: [ 'refresh' ] });
 const callUpdateComponent = rpc.declare({ object: 'zarap', method: 'update_component', params: [ 'name' ] });
@@ -98,9 +99,11 @@ const state = {
 	rules: [],
 	migrationLabels: new Map(),
 	rulesets: [],
+	catalog: new Map(),
+	hasAppliedSources: false,
 	// Списки, которые уже лежат на роутере. Обновление идёт за ними, а не за
 	// тем, что набрано на странице: xray-core использует то, что ему применили.
-	appliedRulesets: [],
+	appliedRulesets: '',
 	// Через что скачивать списки — один выбор на все списки сразу: их источники
 	// заблокированы там же, где и всё остальное, так что ответ у них общий.
 	rulesetDetour: 'direct',
@@ -124,6 +127,11 @@ const state = {
 	// affects how a guarded device is labelled, never whether it is guarded.
 	firewall: false
 };
+
+function rulesetSnapshot() {
+	const refs = new Set(state.rules.flatMap(rule => rule.rule_sets || []));
+	return JSON.stringify([ state.rulesets, Array.from(refs).sort() ]);
+}
 
 function loadState(status) {
 	state.enabled = !!status.enabled;
@@ -160,18 +168,19 @@ function loadState(status) {
 			state.migrationLabels.set(state.rules[number - 1], _('Блокировка вместо .srs'));
 	// apply переписывает секции целиком, поэтому список уезжает обратно вместе
 	// со всем остальным — и потерянный здесь набор был бы удалён с роутера.
+	state.catalog.clear();
+	state.hasAppliedSources = (status.rulesets || []).some(source => source.in_use);
 	state.rulesets = (status.rulesets || []).map(function(ruleset) {
+		if (ruleset.size)
+			state.catalog.set(ruleset.url, ruleset);
 		return {
 			tag: ruleset.tag,
 			label: ruleset.label || '',
 			url: ruleset.url || '',
-			kind: ruleset.kind || 'geosite',
-			category: ruleset.category || ''
+			kind: ruleset.kind || 'geosite'
 		};
 	});
-	state.appliedRulesets = state.rulesets.map(function(ruleset) {
-		return Object.assign({}, ruleset);
-	});
+	state.appliedRulesets = rulesetSnapshot();
 	state.rulesetDetour = status.ruleset_detour || 'direct';
 	state.rulesetInterval = status.ruleset_interval != null ? status.ruleset_interval : '1d';
 	state.bootstrapDns = status.bootstrap_dns || 'local';
@@ -424,7 +433,7 @@ function deviceRow(device) {
 function rulesetReferrers(tag) {
 	const found = [];
 	state.rules.forEach(function(rule, index) {
-		if ((rule.rule_sets || []).indexOf(tag) >= 0)
+		if ((rule.rule_sets || []).some(ref => ref.split(':')[0] === tag))
 			found.push(_('правило %d').format(index + 1));
 	});
 	return found;
@@ -782,11 +791,16 @@ function destinationSummary(rule) {
 }
 
 // Тег вроде rs_1 в конфиге xray узнаваем, а в таблице правил — нет.
-function rulesetLabel(tag) {
+function rulesetLabel(ref) {
+	const separator = ref.indexOf(':');
+	if (separator < 0)
+		return ref;
+	const tag = ref.slice(0, separator);
+	const category = ref.slice(separator + 1);
 	const known = state.rulesets.filter(function(ruleset) {
 		return ruleset.tag === tag;
 	})[0];
-	return known && known.label ? _('список «%s»').format(known.label) : tag;
+	return known && category ? (known.label || tag) + ' [' + category + ']' : ref;
 }
 
 // Проверки ввода повторяют те, что стоят на роутере: круг запроса ради опечатки
@@ -874,6 +888,98 @@ function conditionField(label, hint, value) {
 
 // Условия по назначению одного правила. Домены, адреса и порты — по записи на
 // строку; наборы правил отмечаются, потому что они уже объявлены отдельно.
+async function inspectRuleset(source) {
+	const result = await L.resolveDefault(callInspectRuleset(source.url, source.kind,
+		state.rulesetDetour === 'direct' ? [] : submittedOutbounds(),
+		state.rulesetDetour, bootstrapValue()), null);
+	if (!result || !result.ok) {
+		notify(result);
+		return false;
+	}
+	state.catalog.set(source.url, result);
+	return true;
+}
+
+function categoryPicker(source, chosen) {
+	const prefix = source.tag + ':';
+	const panel = E('div', { 'style': 'margin:.5em 0 1em', 'data-source': source.tag });
+	const chips = E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:.3em;margin:.4em 0' });
+	const body = E('div');
+	const search = E('input', { 'type': 'search', 'class': 'cbi-input-text',
+		'aria-label': _('Поиск категорий в %s').format(source.label || source.tag),
+		'placeholder': _('Поиск по категориям'), 'style': 'width:100%' });
+	const matches = E('div', { 'style': 'max-height:12em;overflow:auto;margin-top:.3em' });
+	let limit = 40;
+	function drawChips(categories) {
+		const selected = Array.from(chosen).filter(ref => ref.startsWith(prefix));
+		dom.content(chips, selected.map(function(ref) {
+			const name = ref.slice(prefix.length);
+			const missing = categories && !categories.includes(name) &&
+				!(source.kind === 'geosite' && categories.includes(name.split('@')[0]));
+			return E('button', { 'type': 'button', 'class': 'btn' + (missing ? ' cbi-button-negative' : ''),
+				'aria-label': _('Убрать %s').format(name), 'title': missing ? _('Нет в файле') : name,
+				'click': function() {
+					chosen.delete(ref);
+					for (const box of matches.querySelectorAll('input'))
+						if (box.value === name)
+							box.checked = false;
+					drawChips(categories);
+				}
+			}, name + (missing ? _(' (нет в файле)') : '') + ' ×');
+		}));
+	}
+
+	function draw() {
+		const info = state.catalog.get(source.url);
+		const categories = info && info.categories;
+		drawChips(categories);
+		if (!categories) {
+			dom.content(body, E('button', { 'type': 'button', 'class': 'btn',
+				'click': async function(ev) {
+					const button = ev.currentTarget;
+					button.disabled = true;
+					dom.content(button, _('Загрузка…'));
+					await inspectRuleset(source);
+					draw();
+					dom.content(document.querySelector('#zarap-rulesets-body'), renderRulesets());
+				}
+			}, _('Загрузить категории')));
+			return;
+		}
+		if (!body.contains(search))
+			dom.content(body, [ search, matches ]);
+		const query = search.value.trim().toLowerCase();
+		const names = categories.filter(name => name.includes(query));
+		const rows = names.slice(0, limit).map(function(name) {
+			const ref = prefix + name;
+			const box = E('input', { 'type': 'checkbox', 'data-ruleset': source.tag,
+				'value': name, 'checked': chosen.has(ref) ? '' : null });
+			box.addEventListener('change', function() {
+				if (box.checked)
+					chosen.add(ref);
+				else
+					chosen.delete(ref);
+				drawChips(categories);
+			});
+			return E('label', { 'style': 'display:block;padding:.2em 0' }, [ box, ' ' + name ]);
+		});
+		if (names.length > limit)
+			rows.push(E('button', { 'type': 'button', 'class': 'btn',
+				'click': function() { limit += 40; draw(); }
+			}, _('Показать ещё (%d)').format(names.length - limit)));
+		dom.content(matches, rows.length ? rows : [ E('em', {}, _('Категории не найдены')) ]);
+	}
+	search.addEventListener('input', function() {
+		limit = 40;
+		matches.scrollTop = 0;
+		draw();
+	});
+	dom.content(panel, [ E('strong', {}, source.label || source.tag),
+		E('small', {}, ' · ' + source.kind), chips, body ]);
+	draw();
+	return panel;
+}
+
 function destinationPicker(rule, owner, onDone) {
 	const domains = conditionField(_('Домены'),
 		_('youtube.com — имя и всё под ним, .googlevideo.com — только поддомены'),
@@ -890,23 +996,14 @@ function destinationPicker(rule, owner, onDone) {
 	});
 	network.value = rule.network || '';
 
-	const chosen = {};
-	(rule.rule_sets || []).forEach(function(tag) { chosen[tag] = true; });
-	const sets = state.rulesets.map(function(ruleset) {
-		const box = E('input', {
-			'type': 'checkbox', 'data-ruleset': ruleset.tag,
-			'checked': chosen[ruleset.tag] ? '' : null
-		});
-		box.addEventListener('change', function() {
-			if (box.checked)
-				chosen[ruleset.tag] = true;
-			else
-				delete chosen[ruleset.tag];
-		});
-		const meta = (ruleset.kind || 'geosite') + ':' + (ruleset.category || '');
-		return E('div', {}, [ E('label', {}, [ box, ' ',
-			ruleset.label || ruleset.tag, E('small', {}, ' [' + meta + '] ' + ruleset.url) ]) ]);
-	});
+	const chosen = new Set(rule.rule_sets || []);
+	const sets = state.rulesets.map(source => categoryPicker(source, chosen));
+	for (const ref of chosen) {
+		if (!state.rulesets.some(source => ref.startsWith(source.tag + ':')))
+			sets.push(E('button', { 'class': 'btn cbi-button-negative', 'type': 'button',
+				'click': function(ev) { chosen.delete(ref); ev.currentTarget.remove(); }
+			}, _('Неизвестный список %s ×').format(ref)));
+	}
 
 	const error = E('div', { 'class': 'error', 'style': 'display:none' });
 
@@ -945,7 +1042,7 @@ function destinationPicker(rule, owner, onDone) {
 					rule.ip_cidr = read[1].values;
 					rule.ports = read[2].values;
 					rule.network = network.value;
-					rule.rule_sets = Object.keys(chosen);
+					rule.rule_sets = Array.from(chosen);
 					ui.hideModal();
 					onDone();
 				})
@@ -1014,12 +1111,48 @@ function ruleRow(rule, index, owner) {
 	]);
 }
 
+const DAT_PRESETS = [
+	{ label: 'V2Fly GeoSite', kind: 'geosite', url: 'https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat' },
+	{ label: 'V2Fly GeoIP', kind: 'geoip', url: 'https://github.com/v2fly/geoip/releases/latest/download/geoip.dat' }
+];
+
+async function addSource(source) {
+	if (state.rulesets.some(item => item.url === source.url)) {
+		ui.addNotification(null, E('p', {}, _('Этот источник уже добавлен. Выберите категории в правиле.')), 'error');
+		return false;
+	}
+	const tag = allocateRulesetTag();
+	if (!tag) {
+		ui.addNotification(null, E('p', {}, _('Слишком много списков')), 'error');
+		return false;
+	}
+	const buttons = document.querySelectorAll('#zarap-add-ruleset, [data-preset]');
+	buttons.forEach(button => { button.disabled = true; });
+	const progress = document.querySelector('#zarap-inspecting');
+	dom.content(progress, _('Загружаю файл и читаю категории…'));
+	try {
+		if (!await inspectRuleset(source))
+			return false;
+		state.rulesets.push(Object.assign({ tag: tag }, source));
+		refresh();
+		return true;
+	}
+	finally {
+		buttons.forEach(button => { button.disabled = false; });
+		dom.content(progress, '');
+	}
+}
+
 function rulesetRow(ruleset, owner) {
 	const used = rulesetReferrers(ruleset.tag);
-	const spec = (ruleset.kind || 'geosite') + ':' + (ruleset.category || '');
+	const info = state.catalog.get(ruleset.url);
+	const spec = ruleset.kind + (info ? ' · ' + formatBytes(info.size) + ' · ' +
+		_('категорий: %d').format(info.count || (info.categories ? info.categories.length : 0)) : ' · ' + _('не загружен'));
+	const tight = info && state.cache.free && info.size + CACHE_WARNING > state.cache.free;
 	return E('tr', { 'class': 'tr', 'data-ruleset': ruleset.tag }, [
 		E('td', { 'class': 'td' }, ruleset.label || ruleset.tag),
-		E('td', { 'class': 'td' }, E('code', {}, spec)),
+		E('td', { 'class': 'td' }, [ E('span', {}, spec),
+			tight ? E('div', { 'class': 'error' }, _('Для хранения и обновления файла может не хватить места')) : '' ]),
 		E('td', { 'class': 'td' }, E('code', { 'style': 'word-break:break-all' }, ruleset.url)),
 		E('td', { 'class': 'td' }, used.length
 			? statusPill(true, _('используется'), '')
@@ -1033,6 +1166,7 @@ function rulesetRow(ruleset, owner) {
 					? _('Ссылаются: %s').format(used.join(', '))
 					: _('Удалить список'),
 				'click': ui.createHandlerFn(owner, function() {
+					state.catalog.delete(ruleset.url);
 					state.rulesets = state.rulesets.filter(function(other) {
 						return other.tag !== ruleset.tag;
 					});
@@ -1129,10 +1263,10 @@ function rulesetRefreshRow(owner) {
 	const context = rulesetRefreshRow.owner;
 	// Роутер обновит то, что ему применили, поэтому и кнопка смотрит на
 	// применённое: набранный, но не сохранённый список xray ещё не видел.
-	const applied = state.appliedRulesets.length;
-	const pending = JSON.stringify(state.rulesets) !== JSON.stringify(state.appliedRulesets);
+	const applied = state.hasAppliedSources;
+	const pending = rulesetSnapshot() !== state.appliedRulesets;
 	const note = !applied
-		? _('Списки появятся здесь после применения.')
+		? _('Обновление доступно после применения правила со списком.')
 		: state.enabled
 		? _('Файлы .dat скачиваются заново и проверяются перед перезапуском xray. При ошибке прежние файлы возвращаются на место.')
 		: _('Zarap выключен: файлы .dat скачаются заново и сохранятся на роутере без запуска xray.');
@@ -1141,14 +1275,22 @@ function rulesetRefreshRow(owner) {
 			'id': 'zarap-refresh-rulesets',
 			'class': 'btn cbi-button-action',
 			'disabled': applied ? null : '',
-			'title': applied ? '' : _('На роутере пока нет применённых списков'),
+			'title': applied ? '' : _('Списки ещё не используются в применённых правилах'),
 			'click': ui.createHandlerFn(context, async function(ev) {
 				const button = ev.currentTarget;
 				button.disabled = true;
 				dom.content(button, _('Обновление…'));
 				const result = await callRefreshRulesets();
-				if (result && result.ok)
+				if (result && result.ok) {
 					state.cache = result.cache || state.cache;
+					const status = await L.resolveDefault(callStatus(), {});
+					const warning = document.querySelector('#zarap-geodata-warning');
+					if (warning && !status.geodata_rollback)
+						warning.remove();
+					for (const source of (status.rulesets || []))
+						if (source.size && state.rulesets.some(item => item.url === source.url && item.kind === source.kind))
+							state.catalog.set(source.url, source);
+				}
 				notify(result, result && result.restarted
 					? _('Списки скачаны заново и применены в xray')
 					: _('Файлы списков (.dat) обновлены на роутере'));
@@ -1158,8 +1300,10 @@ function rulesetRefreshRow(owner) {
 			})
 		}, _('Обновить списки сейчас')),
 		E('small', { 'style': 'margin-left:.5em' }, note),
-		applied && pending ? E('div', { 'data-field': 'ruleset-refresh-pending' },
-			E('small', {}, _('на странице есть несохранённые изменения списков — обновится то, что уже применено'))) : ''
+		pending ? E('div', { 'data-field': 'ruleset-refresh-pending' },
+			E('small', {}, applied
+				? _('Есть несохранённые изменения источников или категорий — обновится то, что уже применено')
+				: _('Сохраните изменения источников и категорий.'))) : ''
 	]);
 }
 
@@ -1588,11 +1732,12 @@ return view.extend({
 
 				E('div', { 'class': 'cbi-section' }, [
 					E('h3', {}, _('Списки правил')),
-					E('p', {}, _('Готовые наборы доменов (geosite) и IP-подсетей (geoip) в формате .dat (V2Ray/Xray). По расписанию файлы обновляет сам xray-core (geodata) с горячей перезагрузкой без разрыва соединений; при первом применении недостающие .dat скачиваются заранее через выбранное подключение. Одинаковый URL файла с разными категориями скачивается один раз.')),
+					E('p', {}, _('Добавьте источник .dat один раз. В каждом правиле нажмите «Куда…» и выберите нужные категории. При добавлении файл загружается в оперативную память. На флеш-память записываются только файлы, используемые в правилах.')),
+					status.geodata_rollback ? E('p', { 'class': 'error', 'id': 'zarap-geodata-warning' }, _('В журнале Xray есть ошибка автообновления списков. Xray начал откат. Проверьте категории и журнал.')) : '',
 					E('table', { 'class': 'table', 'id': 'zarap-rulesets' }, [
 						E('thead', {}, E('tr', { 'class': 'tr table-titles' }, [
 							E('th', { 'class': 'th' }, _('Название')),
-							E('th', { 'class': 'th' }, _('Категория')),
+							E('th', { 'class': 'th' }, _('Тип, размер и категории')),
 							E('th', { 'class': 'th' }, _('Адрес')),
 							E('th', { 'class': 'th' }, _('Состояние')),
 							E('th', { 'class': 'th' }, '')
@@ -1603,16 +1748,19 @@ return view.extend({
 					E('p', { 'id': 'zarap-cache' }, renderCache()),
 					E('p', { 'id': 'zarap-ruleset-refresh' }, rulesetRefreshRow(this)),
 					E('div', { 'class': 'cbi-value' }, [
-						E('label', { 'class': 'cbi-value-title', 'for': 'zarap-ruleset-url' }, _('Добавить список')),
+						E('label', { 'class': 'cbi-value-title', 'for': 'zarap-ruleset-url' }, _('Добавить источник')),
 						E('div', { 'class': 'cbi-value-field' }, [
+							E('small', {}, _('Загрузка начнётся сразу через выбранное выше подключение. Если GitHub недоступен напрямую, сначала выберите прокси.')),
+							E('div', { 'style': ACTION_ROW }, DAT_PRESETS.map(source =>
+								E('button', { 'type': 'button', 'class': 'btn', 'data-preset': source.kind,
+									'title': source.url, 'click': () => addSource(source) }, '+ ' + source.label))),
+							E('p', { 'id': 'zarap-inspecting', 'role': 'status' }),
 							E('input', {
 								'id': 'zarap-ruleset-url', 'class': 'cbi-input-text',
 								'style': 'width:100%', 'placeholder': 'https://example.org/geosite.dat'
 							}),
 							E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:.5em;margin-top:.5em' }, [
 								E('select', { 'id': 'zarap-ruleset-kind', 'class': 'cbi-input-select' }),
-								E('input', { 'id': 'zarap-ruleset-category', 'class': 'cbi-input-text',
-									'placeholder': _('Категория (напр. youtube)') }),
 								E('input', { 'id': 'zarap-ruleset-label', 'class': 'cbi-input-text',
 									'placeholder': _('Название') })
 							]),
@@ -1620,10 +1768,9 @@ return view.extend({
 								E('button', {
 									'id': 'zarap-add-ruleset',
 									'class': 'btn cbi-button-add',
-									'click': ui.createHandlerFn(this, function() {
+									'click': ui.createHandlerFn(this, async function() {
 										const url = document.querySelector('#zarap-ruleset-url');
 										const kind = document.querySelector('#zarap-ruleset-kind');
-										const category = document.querySelector('#zarap-ruleset-category');
 										const label = document.querySelector('#zarap-ruleset-label');
 										const address = url.value.trim();
 										if (!/^https:\/\/[!-~]+$/.test(address)) {
@@ -1636,35 +1783,10 @@ return view.extend({
 											url.focus();
 											return;
 										}
-										const cat = category.value.trim().toLowerCase();
-										if (!/^[a-z0-9_!@.-]{1,64}$/.test(cat)) {
-											ui.addNotification(null, E('p', {}, _('Укажите категорию (тег) внутри .dat-файла, например youtube или ru-blocked')), 'error');
-											category.focus();
-											return;
+										if (await addSource({ url: address, kind: kind.value, label: label.value.trim() })) {
+											url.value = '';
+											label.value = '';
 										}
-										const tag = allocateRulesetTag();
-										if (!tag) {
-											ui.addNotification(null, E('p', {}, _('Слишком много списков')), 'error');
-											return;
-										}
-										// Источники списков заблокированы там же, где и всё
-										// остальное, поэтому первый заведённый список сам
-										// поднимает загрузку на подключение. Дальше выбор
-										// принадлежит пользователю, и добавление ещё одного
-										// списка его уже не трогает.
-										if (!state.rulesets.length && state.rulesetDetour === 'direct'
-											&& state.outbounds.length)
-											state.rulesetDetour = state.outbounds[0].tag;
-										state.rulesets.push({
-											tag: tag, label: label.value.trim(), url: address,
-											kind: (kind && kind.value === 'geoip') ? 'geoip' : 'geosite',
-											category: cat
-										});
-										url.value = '';
-										category.value = '';
-										label.value = '';
-										ui.addNotification(null, E('p', {}, _('Список добавлен: его уже можно выбрать в правиле. Файл .dat скачается при применении')), 'info');
-										refresh();
 									})
 								}, _('Добавить'))
 							])

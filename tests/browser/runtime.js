@@ -38,7 +38,7 @@ const fixtures = {
     rulesets: [
       {
         tag: 'rs_1', label: 'Реклама', url: 'https://example.org/geosite.dat',
-        kind: 'geosite', category: 'category-ads-all',
+        kind: 'geosite', categories: ['category-ads-all'], size: 2048,
         in_use: false
       }
     ],
@@ -136,6 +136,10 @@ const handlers = {
     ? { ok: false, error: window.__mockState.applyError }
     : { ok: true, enabled: true },
   restart: () => ({ ok: true }),
+  inspect_ruleset: (url, kind) => window.__mockState.inspectError
+    ? { ok: false, error: 'Ошибка загрузки' }
+    : { ok: true, size: 4096, categories: kind === 'geoip' ? ['ru', 'telegram']
+      : url.includes('v2fly') ? ['youtube', 'openai', 'google', 'google-play'] : ['ru-blocked'] },
   refresh_rulesets: () => window.__mockState.refreshError
     ? {
       ok: false,

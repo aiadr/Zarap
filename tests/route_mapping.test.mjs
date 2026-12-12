@@ -221,13 +221,13 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 		const ipOnly = generate([OUT_1], [{ ip_cidr: ['10.0.0.0/8'], target: 'out_1' }], 'direct');
 		assert.equal('sniffing' in ipOnly.inbounds[0], false);
 
-		const geoipOnly = generate([OUT_1], [{ rule_sets: ['rs_1'], target: 'out_1' }], 'direct', {
-			rulesets: [{ tag: 'rs_1', url: 'https://e.org/geoip.dat', kind: 'geoip', category: 'telegram' }]
+		const geoipOnly = generate([OUT_1], [{ rule_sets: ['rs_1:telegram'], target: 'out_1' }], 'direct', {
+			rulesets: [{ tag: 'rs_1', url: 'https://e.org/geoip.dat', kind: 'geoip' }]
 		});
 		assert.equal('sniffing' in geoipOnly.inbounds[0], false);
 
-		const geosite = generate([OUT_1], [{ rule_sets: ['rs_1'], target: 'out_1' }], 'direct', {
-			rulesets: [{ tag: 'rs_1', url: 'https://e.org/geosite.dat', kind: 'geosite', category: 'youtube' }]
+		const geosite = generate([OUT_1], [{ rule_sets: ['rs_1:youtube'], target: 'out_1' }], 'direct', {
+			rulesets: [{ tag: 'rs_1', url: 'https://e.org/geosite.dat', kind: 'geosite' }]
 		});
 		assert.equal(geosite.inbounds[0].sniffing.enabled, true);
 		assert.equal(geosite.inbounds[0].sniffing.routeOnly, true);
@@ -254,11 +254,10 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 		assert.notEqual(geositeFile, geoipFile);
 
 		const rulesets = [
-			{ tag: 'rs_1', label: 'YouTube', url: 'https://example.org/geosite.dat', kind: 'geosite', category: 'youtube' },
-			{ tag: 'rs_2', label: 'OpenAI', url: 'https://example.org/geosite.dat', kind: 'geosite', category: 'openai' },
-			{ tag: 'rs_3', label: 'Telegram IP', url: 'https://example.org/geoip.dat', kind: 'geoip', category: 'telegram' }
+			{ tag: 'rs_1', label: 'Domains', url: 'https://example.org/geosite.dat', kind: 'geosite' },
+			{ tag: 'rs_3', label: 'Telegram IP', url: 'https://example.org/geoip.dat', kind: 'geoip' }
 		];
-		const config = generate([OUT_1], [{ rule_sets: ['rs_1', 'rs_2', 'rs_3'], target: 'out_1' }], 'direct', {
+		const config = generate([OUT_1], [{ rule_sets: ['rs_1:youtube', 'rs_1:openai', 'rs_3:telegram'], target: 'out_1' }], 'direct', {
 			rulesets, rulesetDetour: 'out_1', rulesetInterval: '12h'
 		});
 		assert.deepEqual(config.geodata, {
@@ -274,18 +273,18 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 		assert.deepEqual(group[0].domain, [`ext:${geositeFile}:youtube`, `ext:${geositeFile}:openai`]);
 		assert.deepEqual(group[1].ip, [`ext:${geoipFile}:telegram`]);
 
-		const disabled = generate([OUT_1], [{ rule_sets: ['rs_1'], target: 'out_1' }], 'direct', {
+		const disabled = generate([OUT_1], [{ rule_sets: ['rs_1:youtube'], target: 'out_1' }], 'direct', {
 			rulesets, rulesetDetour: 'out_1', rulesetInterval: ''
 		});
 		assert.equal('geodata' in disabled, false);
 	});
 
 	test('reusing tag rs_1 with a new URL produces a distinct .dat filename', () => {
-		const first = generate([OUT_1], [{ rule_sets: ['rs_1'], target: 'out_1' }], 'direct', {
-			rulesets: [{ tag: 'rs_1', url: 'https://a.example/geosite.dat', kind: 'geosite', category: 'youtube' }]
+		const first = generate([OUT_1], [{ rule_sets: ['rs_1:youtube'], target: 'out_1' }], 'direct', {
+			rulesets: [{ tag: 'rs_1', url: 'https://a.example/geosite.dat', kind: 'geosite' }]
 		});
-		const second = generate([OUT_1], [{ rule_sets: ['rs_1'], target: 'out_1' }], 'direct', {
-			rulesets: [{ tag: 'rs_1', url: 'https://b.example/geosite.dat', kind: 'geosite', category: 'youtube' }]
+		const second = generate([OUT_1], [{ rule_sets: ['rs_1:youtube'], target: 'out_1' }], 'direct', {
+			rulesets: [{ tag: 'rs_1', url: 'https://b.example/geosite.dat', kind: 'geosite' }]
 		});
 		assert.notEqual(first.geodata.assets[0].file, second.geodata.assets[0].file);
 	});
@@ -293,9 +292,9 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 	test('skip_assets omits not-yet-downloaded ext: references and geodata entries during dry-run validation', () => {
 		const geositeFile = assetFile('https://example.org/geosite.dat');
 		const rulesets = [
-			{ tag: 'rs_1', url: 'https://example.org/geosite.dat', kind: 'geosite', category: 'youtube' }
+			{ tag: 'rs_1', url: 'https://example.org/geosite.dat', kind: 'geosite' }
 		];
-		const config = generate([OUT_1], [{ domains: ['example.com'], rule_sets: ['rs_1'], target: 'out_1' }], 'direct', {
+		const config = generate([OUT_1], [{ domains: ['example.com'], rule_sets: ['rs_1:youtube'], target: 'out_1' }], 'direct', {
 			rulesets, resolveAll: true, bootstrap: 'https://1.1.1.1/dns-query', skipAssets: { [geositeFile]: true }
 		});
 		assert.deepEqual(tproxyRules(config)[0].domain, ['domain:example.com']);
@@ -305,7 +304,7 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 	});
 
 	test('an unused rule set emits no geodata block', () => {
-		const rulesets = [{ tag: 'rs_1', url: 'https://example.org/geosite.dat', kind: 'geosite', category: 'ads' }];
+		const rulesets = [{ tag: 'rs_1', url: 'https://example.org/geosite.dat', kind: 'geosite' }];
 		const config = generate([OUT_1], [{ clients: ['00:11:22:33:44:55'], target: 'out_1' }], 'direct', {
 			rulesets
 		});
@@ -400,8 +399,8 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 
 	test('resolve_all marks every tunnel DNS strict and tunnels non-IP queries without false NOERROR or plaintext downgrade', () => {
 		const geositeFile = assetFile('https://e.org/geosite.dat');
-		const rulesets = [{ tag: 'rs_1', url: 'https://e.org/geosite.dat', kind: 'geosite', category: 'youtube' }];
-		const rules = [{ domains: ['example.com'], rule_sets: ['rs_1'], target: 'out_1' }];
+		const rulesets = [{ tag: 'rs_1', url: 'https://e.org/geosite.dat', kind: 'geosite' }];
+		const rules = [{ domains: ['example.com'], rule_sets: ['rs_1:youtube'], target: 'out_1' }];
 
 		const off = generate([OUT_1], rules, 'direct', { rulesets });
 		assert.deepEqual(off.dns.servers[1].domains, ['domain:example.com']);
@@ -462,8 +461,8 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 	});
 
 	test('a list fetched directly needs bootstrap DNS for its host', () => {
-		const rulesets = [{ tag: 'rs_1', url: 'https://example.org/geosite.dat', kind: 'geosite', category: 'ads' }];
-		const rules = [{ rule_sets: ['rs_1'], target: 'block' }];
+		const rulesets = [{ tag: 'rs_1', url: 'https://example.org/geosite.dat', kind: 'geosite' }];
+		const rules = [{ rule_sets: ['rs_1:ads'], target: 'block' }];
 		const direct = generate([OUT_ADDR], rules, 'direct', { rulesets });
 		assert.deepEqual(direct.dns.servers, [{ address: 'localhost' }]);
 

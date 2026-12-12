@@ -336,14 +336,14 @@ test('shows conditions by destination and hands them back untouched', async ({ p
     window.__statusOverride = {
       rulesets: [
         { tag: 'rs_1', label: 'Реклама', url: 'https://example.org/geosite.dat',
-          kind: 'geosite', category: 'category-ads-all',
+          kind: 'geosite', categories: ['category-ads-all'], size: 2048,
           in_use: true }
       ],
       ruleset_detour: 'direct',
       ruleset_interval: '1d',
       rules: [
         { clients: ['00:11:22:33:44:55'], domains: ['youtube.com'],
-          rule_sets: ['rs_1'], ip_cidr: ['149.154.160.0/20'],
+          rule_sets: ['rs_1:category-ads-all'], ip_cidr: ['149.154.160.0/20'],
           ports: ['443', '1000:2000'], network: 'udp', target: 'out_1' },
         { clients: ['10:20:30:40:50:60'], target: 'block' }
       ]
@@ -353,7 +353,7 @@ test('shows conditions by destination and hands them back untouched', async ({ p
 
   const conditioned = page.locator('#zarap-rules-body tr[data-rule="0"]');
   await expect(conditioned.locator('[data-field="destination"]'))
-    .toHaveText('youtube.com · список «Реклама» · 149.154.160.0/20 · порт 443, 1000:2000 · udp');
+    .toHaveText('youtube.com · Реклама [category-ads-all] · 149.154.160.0/20 · порт 443, 1000:2000 · udp');
   await expect(page.locator('#zarap-rules-body tr[data-rule="1"] [data-field="destination"]'))
     .toHaveText('любой адрес');
 
@@ -370,13 +370,13 @@ test('shows conditions by destination and hands them back untouched', async ({ p
   const sent = applyArgs(calls.find(call => call.method === 'apply'));
   expect(sent.rulesets).toEqual([
     { tag: 'rs_1', label: 'Реклама', url: 'https://example.org/geosite.dat',
-      kind: 'geosite', category: 'category-ads-all' }
+      kind: 'geosite' }
   ]);
   expect(sent.ruleset_detour).toEqual('direct');
   expect(sent.ruleset_interval).toEqual('1d');
   expect(sent.rules).toEqual([
     { clients: ['00:11:22:33:44:55'], domains: ['youtube.com'],
-      rule_sets: ['rs_1'], ip_cidr: ['149.154.160.0/20'],
+      rule_sets: ['rs_1:category-ads-all'], ip_cidr: ['149.154.160.0/20'],
       ports: ['443', '1000:2000'], network: 'udp', target: 'out_1' },
     { clients: ['10:20:30:40:50:60'], domains: [], rule_sets: [], ip_cidr: [], ports: [], network: '', target: 'block' }
   ]);
@@ -397,7 +397,7 @@ test('edits the destination of a rule and sends what was typed', async ({ page }
 
   // Записи нормализуются так же, как их принял бы роутер.
   await expect(rule.locator('[data-field="destination"]'))
-    .toHaveText('youtube.com, .googlevideo.com · список «Реклама» · 149.154.160.0/20 · порт 443, 1000:2000 · udp');
+    .toHaveText('youtube.com, .googlevideo.com · Реклама [category-ads-all] · 149.154.160.0/20 · порт 443, 1000:2000 · udp');
 
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   await expect(page.getByText('Конфигурация применена')).toBeVisible();
@@ -406,7 +406,7 @@ test('edits the destination of a rule and sends what was typed', async ({ page }
   expect(applyArgs(calls.find(call => call.method === 'apply')).rules[0]).toEqual({
     clients: ['00:11:22:33:44:55'],
     domains: ['youtube.com', '.googlevideo.com'],
-    rule_sets: ['rs_1'],
+    rule_sets: ['rs_1:category-ads-all'],
     ip_cidr: ['149.154.160.0/20'],
     ports: ['443', '1000:2000'],
     network: 'udp',
@@ -442,7 +442,6 @@ test('refuses a domain that is not one, in the words the router would use', asyn
 test('rejects sing-box lists on add and ignores extensions inside the query', async ({ page }) => {
   await openZarap(page);
   const url = page.locator('#zarap-ruleset-url');
-  await page.locator('#zarap-ruleset-category').fill('youtube');
   await url.fill('https://example.org/old.SRS?rev=1');
   await page.locator('#zarap-add-ruleset').click();
   await expect(page.locator('#notifications .error')).toContainText('Выберите файл .dat');
@@ -450,35 +449,34 @@ test('rejects sing-box lists on add and ignores extensions inside the query', as
   await expect(page.locator('tr[data-ruleset="rs_2"]')).toHaveCount(0);
   await url.fill('https://example.org/new.dat?from=old.srs');
   await page.locator('#zarap-add-ruleset').click();
-  await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('geosite:youtube');
+  await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('geosite · 4 КиБ');
 });
 
 test('adds a rule set and points a rule at it', async ({ page }) => {
   await openZarap(page);
 
-  await page.locator('#zarap-ruleset-url').fill('https://example.org/geosite.dat');
+  await page.locator('#zarap-ruleset-url').fill('https://example.org/blocked.dat');
   await page.locator('#zarap-ruleset-kind').selectOption('geosite');
-  await page.locator('#zarap-ruleset-category').fill('ru-blocked');
   await page.locator('#zarap-ruleset-label').fill('Заблокированное');
   await page.locator('#zarap-add-ruleset').click();
 
   const added = page.locator('tr[data-ruleset="rs_2"]');
   await expect(added).toContainText('Заблокированное');
-  await expect(added).toContainText('geosite:ru-blocked');
+  await expect(added).toContainText('категорий: 1');
   // Подключение и расписание выбираются один раз на все списки, а не в строке списка.
   await expect(added).not.toContainText('Нидерланды');
   await expect(page.locator('#zarap-ruleset-detour')).toHaveValue('out_1');
   await expect(page.locator('#zarap-ruleset-interval')).toHaveValue('1d');
 
-  // Ничего не ушло на роутер: список уезжает вместе с применением.
+  // Предпросмотр не сохраняет конфигурацию.
   let calls = await page.evaluate(() => window.__rpcCalls);
-  expect(calls.every(call => ['status', 'updates', 'logs'].includes(call.method))).toBe(true);
+  expect(calls.every(call => ['status', 'updates', 'logs', 'inspect_ruleset'].includes(call.method))).toBe(true);
 
   const rule = page.locator('#zarap-rules-body tr[data-rule="1"]');
   await rule.getByRole('button', { name: 'Куда…' }).click();
   await page.locator('input[data-ruleset="rs_2"]').check();
   await page.locator('button[data-action="save-destination"]').click();
-  await expect(rule.locator('[data-field="destination"]')).toHaveText('список «Заблокированное»');
+  await expect(rule.locator('[data-field="destination"]')).toHaveText('Заблокированное [ru-blocked]');
 
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   await expect(page.getByText('Конфигурация применена')).toBeVisible();
@@ -486,12 +484,12 @@ test('adds a rule set and points a rule at it', async ({ page }) => {
   calls = await page.evaluate(() => window.__rpcCalls);
   const apply = applyArgs(calls.find(call => call.method === 'apply'));
   expect(apply.rulesets).toContainEqual({
-    tag: 'rs_2', label: 'Заблокированное', url: 'https://example.org/geosite.dat',
-    kind: 'geosite', category: 'ru-blocked'
+    tag: 'rs_2', label: 'Заблокированное', url: 'https://example.org/blocked.dat',
+    kind: 'geosite'
   });
   expect(apply.ruleset_detour).toEqual('out_1');
   expect(apply.ruleset_interval).toEqual('1d');
-  expect(apply.rules[1].rule_sets).toEqual(['rs_2']);
+  expect(apply.rules[1].rule_sets).toEqual(['rs_2:ru-blocked']);
 });
 
 test('picks the download connection and schedule once for every list', async ({ page }) => {
@@ -681,9 +679,19 @@ test('says how much room the rule set cache leaves', async ({ page }) => {
   await expect(page.locator('[data-field="cache-warning"]')).toBeVisible();
 });
 
+async function withActiveSource(page, enabled = true) {
+  await page.addInitScript(enabled => {
+    window.__statusOverride = { enabled, rulesets: [
+      { tag: 'rs_1', label: 'Реклама', url: 'https://example.org/geosite.dat',
+        kind: 'geosite', categories: ['category-ads-all'], size: 2048, in_use: true }
+    ] };
+  }, enabled);
+}
+
 test('forces every list to be downloaded again', async ({ page }) => {
   // Ждать интервала нечего, когда список поправили на источнике или он не
   // скачался, пока роутер был без интернета. Обновляются все списки сразу.
+  await withActiveSource(page);
   await openZarap(page);
 
   const button = page.locator('#zarap-refresh-rulesets');
@@ -701,7 +709,7 @@ test('forces every list to be downloaded again', async ({ page }) => {
 });
 
 test('says the lists will be updated without starting xray when Zarap is off', async ({ page }) => {
-  await page.addInitScript(() => { window.__statusOverride = { enabled: false }; });
+  await withActiveSource(page, false);
   await openZarap(page);
   // runtime.js пересоздаёт __mockState при загрузке, поэтому ответ мока
   // настраивается после неё, как и в остальных тестах.
@@ -715,6 +723,7 @@ test('says the lists will be updated without starting xray when Zarap is off', a
 test('keeps the old lists when the refresh cannot reach their source', async ({ page }) => {
   // Обновление списка не должно стоить дому интернета: роутер возвращает
   // прежние файлы, а страница обязана сказать, что нового списка нет.
+  await withActiveSource(page);
   await openZarap(page);
   await page.evaluate(() => {
     window.__mockState.refreshError = 'Списки не обновились: xray не поднялся с новыми файлами. Прежние файлы возвращены, служба работает на них';
@@ -728,18 +737,19 @@ test('keeps the old lists when the refresh cannot reach their source', async ({ 
 });
 
 test('refreshing goes after the lists the router has, not the ones on the page', async ({ page }) => {
+  await withActiveSource(page);
   await openZarap(page);
 
-  await page.locator('#zarap-ruleset-url').fill('https://example.org/geosite.dat');
-  await page.locator('#zarap-ruleset-category').fill('ru-blocked');
+  await page.locator('#zarap-ruleset-url').fill('https://example.org/blocked.dat');
   await page.locator('#zarap-add-ruleset').click();
   await expect(page.locator('[data-field="ruleset-refresh-pending"]'))
     .toContainText('обновится то, что уже применено');
 
-  // Списков на роутере нет вовсе — обновлять нечего, и кнопка это говорит.
+});
+
+test('refresh is disabled without saved sources', async ({ page }) => {
   await page.addInitScript(() => { window.__statusOverride = { rulesets: [] }; });
-  await page.reload();
-  await expect.poll(() => page.locator('body').getAttribute('data-ready')).toBe('true');
+  await openZarap(page);
   await expect(page.locator('#zarap-refresh-rulesets')).toBeDisabled();
 });
 
@@ -974,4 +984,126 @@ test('deleting a rule warns what the device loses', async ({ page }) => {
   await expect(page.locator('#zarap-rules-body tr')).toHaveCount(1);
   // The television is no longer guarded, so its lease is no longer editable.
   await expect(page.locator('tr[data-mac="00:11:22:33:44:55"] input[data-field="ip"]')).toHaveCount(0);
+});
+
+test('searches, combines and removes categories across sources without changing other rules', async ({ page }) => {
+  await openZarap(page);
+  await expect(page.locator('#zarap-ruleset-category')).toHaveCount(0);
+  await page.locator('[data-preset="geosite"]').click();
+  await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('категорий: 4');
+  await page.locator('[data-preset="geosite"]').click();
+  await expect(page.locator('#notifications .error')).toContainText('уже добавлен');
+  await page.locator('[data-preset="geoip"]').click();
+  await expect(page.locator('tr[data-ruleset="rs_3"]')).toContainText('категорий: 2');
+  const first = page.locator('#zarap-rules-body tr[data-rule="1"]');
+  const second = page.locator('#zarap-rules-body tr[data-rule="0"]');
+  const source = page.locator('[data-source="rs_2"]');
+  const search = source.locator('input[type="search"]');
+  const save = page.locator('[data-action="save-destination"]');
+  await first.getByRole('button', { name: 'Куда…' }).click();
+  await search.fill('ooG');
+  await expect(source.locator('input[type="checkbox"]')).toHaveCount(2);
+  await source.locator('[value="google"]').check();
+  await search.fill('tube');
+  await source.locator('[value="youtube"]').check();
+  await search.fill('ai');
+  await source.locator('[value="openai"]').check();
+  await source.getByRole('button', { name: 'Убрать google', exact: true }).click();
+  await page.locator('[data-source="rs_3"] [value="telegram"]').check();
+  await save.click();
+  await expect(first).toContainText('V2Fly GeoSite [youtube]');
+  await expect(first).toContainText('V2Fly GeoIP [telegram]');
+  await expect(page.locator('tr[data-ruleset="rs_2"] [data-action="remove-ruleset"]')).toBeDisabled();
+  await first.getByRole('button', { name: 'Куда…' }).click();
+  await source.getByRole('button', { name: 'Убрать youtube' }).click();
+  await page.getByRole('button', { name: 'Отмена', exact: true }).click();
+  await second.getByRole('button', { name: 'Куда…' }).click();
+  await source.locator('[value="google"]').check();
+  await save.click();
+  await page.getByRole('button', { name: 'Сохранить и применить' }).click();
+  const calls = await page.evaluate(() => window.__rpcCalls);
+  expect(calls.filter(c => c.method === 'inspect_ruleset')).toHaveLength(2);
+  const applied = applyArgs(calls.find(c => c.method === 'apply'));
+  expect(applied.rules[1].rule_sets).toEqual(['rs_2:youtube', 'rs_2:openai', 'rs_3:telegram']);
+  expect(applied.rules[0].rule_sets).toEqual(['rs_2:google']);
+  expect(applied.rulesets).toHaveLength(3);
+  for (const item of applied.rulesets)
+    expect(Object.keys(item).sort()).toEqual(['kind', 'label', 'tag', 'url']);
+});
+
+test('failed preview is retryable and does not create an empty source', async ({ page }) => {
+  await openZarap(page);
+  await page.evaluate(() => { window.__mockState.inspectError = true; });
+  await page.locator('[data-preset="geosite"]').click();
+  await expect(page.locator('#notifications .error')).toContainText('Ошибка загрузки');
+  await expect(page.locator('tr[data-ruleset="rs_2"]')).toHaveCount(0);
+  await page.evaluate(() => { window.__mockState.inspectError = false; });
+  await page.locator('[data-preset="geosite"]').click();
+  await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('V2Fly GeoSite');
+});
+
+test('an unused source loads on demand while refresh waits for an applied rule', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__statusOverride = { rulesets: [
+      { tag: 'rs_1', label: 'Список', url: 'https://example.test/blocked.dat', kind: 'geosite' }
+    ], geodata_rollback: true };
+  });
+  await openZarap(page);
+  await expect(page.getByText('В журнале Xray есть ошибка автообновления')).toBeVisible();
+  await expect(page.locator('#zarap-refresh-rulesets')).toBeDisabled();
+  await page.locator('#zarap-rules-body tr[data-rule="1"]').getByRole('button', { name: 'Куда…' }).click();
+  await page.getByRole('button', { name: 'Загрузить категории' }).click();
+  await page.locator('[data-source="rs_1"] [value="ru-blocked"]').check();
+  await page.locator('[data-action="save-destination"]').click();
+  await expect(page.locator('#zarap-rules-body tr[data-rule="1"]')).toContainText('Список [ru-blocked]');
+  await expect(page.locator('#zarap-refresh-rulesets')).toBeDisabled();
+});
+
+test('category edits mark pending sources and keyboard selection keeps focus', async ({ page }) => {
+  await withActiveSource(page);
+  await openZarap(page);
+  const pending = page.locator('[data-field="ruleset-refresh-pending"]');
+  const rule = page.locator('#zarap-rules-body tr[data-rule="1"]');
+  const open = rule.getByRole('button', { name: 'Куда…' });
+  const box = page.locator('input[data-ruleset="rs_1"]');
+  const save = page.locator('[data-action="save-destination"]');
+  await expect(pending).toHaveCount(0);
+  await open.click();
+  await box.press('Space');
+  await expect(box).toBeFocused();
+  await expect(box).toBeChecked();
+  await save.click();
+  await expect(pending).toContainText('обновится то, что уже применено');
+  await page.locator('#zarap-refresh-rulesets').click();
+  await expect(pending).toBeVisible();
+  await open.click();
+  await page.getByRole('button', { name: 'Убрать category-ads-all' }).click();
+  await expect(box).not.toBeChecked();
+  await save.click();
+  await expect(pending).toHaveCount(0);
+});
+
+test('flags missing GeoIP attributes, preserves malformed labels and clears stale rollback warning', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__statusOverride = {
+      rulesets: [
+        { tag: 'rs_1', label: 'Домены', kind: 'geosite', url: 'https://example.test/a', size: 12, categories: ['telegram'], in_use: true },
+        { tag: 'rs_2', label: 'IP', kind: 'geoip', url: 'https://example.test/b', size: 12, categories: ['telegram'], in_use: true },
+        { tag: 'rs_3', label: 'Новый', kind: 'geoip', url: 'https://example.test/c', size: 12, categories: null, count: 0 }
+      ],
+      rules: [{ rule_sets: ['rs_1:telegram@cn', 'rs_2:telegram@cn', 'rs_1:a:b'], target: 'block' }],
+      geodata_rollback: true
+    };
+  });
+  await openZarap(page);
+  const warning = page.locator('#zarap-geodata-warning');
+  await expect(warning).toBeVisible();
+  await page.evaluate(() => { window.__statusOverride.geodata_rollback = false; });
+  await page.locator('#zarap-refresh-rulesets').click();
+  await expect(warning).toHaveCount(0);
+  const rule = page.locator('#zarap-rules-body tr[data-rule="0"]');
+  await expect(rule).toContainText('Домены [a:b]');
+  await rule.getByRole('button', { name: 'Куда…' }).click();
+  await expect(page.locator('[data-source="rs_1"] [aria-label="Убрать telegram@cn"]')).not.toContainText('нет в файле');
+  await expect(page.locator('[data-source="rs_2"] [aria-label="Убрать telegram@cn"]')).toContainText('нет в файле');
 });
