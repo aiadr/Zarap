@@ -14,7 +14,7 @@ test('apply retries bad or partial downloads and keeps existing files', { skip: 
 	const dir = mkdtempSync(join(tmpdir(), 'zarap-assets-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const source = liftMany(readBackend(), [
-		'result_error', 'fresh_preview', 'verify_categories', 'fetch_assets', 'discard_downloads', 'apply_candidate', 'apply_configuration'
+		'result_error', 'fresh_preview', 'verify_categories', 'cached_dat', 'overlay_free', 'dat_limit', 'fetch_assets', 'discard_downloads', 'apply_candidate', 'apply_configuration'
 	]).replaceAll("'/etc/zarap'", 'ASSETS_DIR').replaceAll("'/etc/config/", "ASSETS_DIR + '/");
 	writeFileSync(join(dir, 'saved.dat'), 'saved');
 	writeFileSync(join(dir, 'one.dat'), 'stale from a failed apply');
@@ -23,6 +23,8 @@ import { access, chmod, mkdir, rename, stat, unlink, writefile, readfile } from 
 const PREVIEW_DIR = ${JSON.stringify(dir)} + '/preview', ASSETS_DIR = ${JSON.stringify(dir)};
 const CONFIG_TMP = ASSETS_DIR + '/config.tmp', NFT_TMP = ASSETS_DIR + '/nft.tmp', NFT_CHECK = ASSETS_DIR + '/check.tmp';
 const CONFIG = ASSETS_DIR + '/config.json', NFT_CONFIG = ASSETS_DIR + '/rules.nft', LISTENER_WAIT = 0;
+function capture() { return { output:'' }; }
+function dat_index(path) { return { ok:readfile(path) == 'saved' }; }
 let attempts = [], files = ['saved.dat', 'one.dat', 'two.dat'];
 function validate_request(args) { return { ok:true, ruleset_detour:'direct' }; }
 function resource_conflict() { return { ok:true }; }
@@ -89,7 +91,7 @@ test('refresh rejects legacy bootstrap DNS before starting a domain proxy and re
 	const backend = readBackend();
 	const source = liftMany(backend, [
 		'result_error', 'input_error', 'valid_ipv4', 'is_domain', 'parse_resolver', 'parse_bootstrap',
-		'clear_assets_backup', 'backup_assets', 'restore_assets', 'fresh_preview', 'verify_categories', 'fetch_assets', 'refresh_rulesets'
+		'clear_assets_backup', 'backup_assets', 'restore_assets', 'fresh_preview', 'verify_categories', 'cached_dat', 'overlay_free', 'dat_limit', 'fetch_assets', 'refresh_rulesets'
 	]).replaceAll("'/etc/zarap'", 'ASSETS_DIR');
 	const results = runUcodeJson(ucode, `
 import { access, chmod, mkdir, rename, stat, unlink, lsdir } from 'fs';
@@ -126,7 +128,8 @@ test('indexes DAT headers, reuses preview on apply and rolls back a missing cate
 	const source = liftMany(readBackend(), [
 		'result_error', 'input_error', 'valid_ruleset_tag', 'validate_rulesets', 'validate_ruleset_detour',
 		'validate_outbounds', 'asset_filename', 'ruleset_plan', 'dat_varint', 'read_dat_index', 'dat_index',
-		'verify_categories', 'fresh_preview', 'fetch_assets', 'inspect_ruleset',
+		'verify_categories', 'fresh_preview', 'cached_dat', 'overlay_free', 'dat_limit', 'fetch_assets', 'inspect_ruleset',
+		'discard_downloads', 'cleanup_stale_assets',
 		'clear_assets_backup', 'backup_assets', 'restore_assets', 'refresh_rulesets'
 	]).replaceAll("'/etc/zarap'", 'ROOT');
 	const result = runUcodeJson(ucode, `
@@ -134,7 +137,12 @@ import { access, chmod, open, mkdir, rename, stat, unlink, lsdir, readfile, writ
 const ROOT = ${JSON.stringify(dir)};
 const PREVIEW_DIR = ROOT + '/preview', ASSETS_DIR = ROOT + '/assets', ASSETS_BACKUP_DIR = ROOT + '/backup';
 let source = { tag:'rs_1', url:'https://example.test/geo.dat', kind:'geosite' };
-let downloads = 0, saved = [];
+let downloads = 0, saved = [], free = 16384, limits = [];
+function startup_hint() { return ''; }
+function capture(cmd) {
+	if (cmd != '/bin/df -k /overlay') die('unexpected command');
+	return { output:'/dev/ubi0_2 45056 20480 ' + free + ' 45% /overlay' };
+}
 function saved_rulesets() { return saved; }
 function saved_policy() {
 	return { legacy:{ lists:[] }, rulesets:saved, rules:[{ rule_sets:['rs_1:missing'] }] };
@@ -146,10 +154,14 @@ function saved_bootstrap() { return 'local'; }
 function system(cmd) {
 	if (cmd[0] == '/bin/cp') {
 		writefile(cmd[2], readfile(cmd[1]));
+		chmod(cmd[2], 0600);
 		return 0;
 	}
 	if (cmd[0] != '/usr/bin/curl') die('unexpected command');
 	downloads++;
+	let limit = index(cmd,'--max-filesize');
+	if (limit < 0) die('missing size limit');
+	push(limits, int(cmd[limit+1]));
 	writefile(cmd[length(cmd)-2], readfile(ROOT + '/domains'));
 	return 0;
 }
@@ -161,12 +173,35 @@ let plan = ruleset_plan([{rule_sets:['rs_1:youtube','rs_1:openai']}], [source]);
 let created = [];
 let applied = fetch_assets(plan.assets, [], 'direct', 'local', false, created);
 let checked = verify_categories(plan);
-let after = [downloads, !!access(PREVIEW_DIR + '/' + created[0])];
+let tmp = PREVIEW_DIR + '/' + created[0];
+let mode = stat(ASSETS_DIR + '/' + created[0]).mode & 0777;
+discard_downloads(created);
+let after = [downloads, !!access(tmp), !!access(ASSETS_DIR + '/' + created[0]), mode];
+let retry = fetch_assets(plan.assets, [], 'direct', 'local', false, []);
+cleanup_stale_assets(plan.assets);
+let retried = [retry.ok, downloads, !!access(tmp)];
 saved = [source];
 let file = ASSETS_DIR + '/' + created[0];
 writefile(file, 'previous');
 let failed = refresh_rulesets();
-printf('%J', {info, again, before, applied, checked, after, failed, downloads, old:readfile(file),
+let old = readfile(file);
+let recovery = [];
+for (let data in ['corrupt', '']) {
+	writefile(file, data);
+	let preview = inspect_ruleset(source);
+	let unchanged = readfile(file) == data;
+	let copy = fetch_assets(plan.assets, [], 'direct', 'local', false, []);
+	push(recovery, [preview.ok, unchanged, copy.ok, verify_categories(plan).ok, downloads]);
+	cleanup_stale_assets(plan.assets);
+}
+saved = [{ url:source.url, kind:'geosite', legacy:true }];
+let legacy = inspect_ruleset(source);
+let legacy_count = downloads;
+saved = [source];
+free = 512;
+let full = refresh_rulesets();
+printf('%J', {info, again, before, applied, checked, after, retried, failed, downloads, old,
+	recovery, legacy, legacy_count, limits, full, retained:verify_categories(plan).ok,
 	geoip:dat_index(ROOT + '/ips','geoip'), wrong:dat_index(ROOT + '/ips','geosite'),
 	truncated:dat_index(ROOT + '/cut','geosite'), malformed:dat_index(ROOT + '/bad','geosite')});`);
 	assert.deepEqual(result.info, { ok: true, categories: ['openai', 'youtube'], size: domains.length });
@@ -174,11 +209,52 @@ printf('%J', {info, again, before, applied, checked, after, failed, downloads, o
 	assert.deepEqual(result.before, [1, false]);
 	assert.equal(result.applied.ok, true);
 	assert.equal(result.checked.ok, true);
-	assert.deepEqual(result.after, [1, false]);
+	assert.deepEqual(result.after, [1, true, false, 0o644]);
+	assert.deepEqual(result.retried, [true, 1, false]);
 	assert.match(result.failed.error, /rs_1:missing/);
-	assert.equal(result.downloads, 2);
+	assert.deepEqual(result.recovery, [[true, true, true, true, 3], [true, true, true, true, 4]]);
+	assert.equal(result.legacy.ok, true);
+	assert.equal(result.legacy_count, 5);
+	assert.equal(result.downloads, 5);
+	assert.deepEqual(result.limits, [32, 15, 32, 32, 32].map(n => n * 1024 * 1024));
+	assert.match(result.full.error, /Недостаточно места/);
+	assert.equal(result.retained, true);
 	assert.equal(result.old, 'previous');
 	assert.deepEqual(result.geoip.categories, ['telegram']);
 	for (const key of ['wrong', 'truncated', 'malformed'])
 		assert.equal(result[key].ok, false);
+});
+
+test('DAT readers ignore unsupported names and only GeoSite accepts attribute fallback', { skip: !hasFs }, t => {
+	const dir = mkdtempSync(join(tmpdir(), 'zarap-names-'));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const label = name => Buffer.concat([Buffer.from([10, name.length + 2, 10, name.length]), Buffer.from(name)]);
+	const unknown = Buffer.concat([label('a+b'), label('X'.repeat(65))]);
+	writeFileSync(join(dir, 'site'), Buffer.concat([unknown, domains]));
+	writeFileSync(join(dir, 'ip'), ips);
+	writeFileSync(join(dir, 'unknown'), unknown);
+	const source = liftMany(readBackend(), [
+		'result_error', 'input_error', 'dat_varint', 'read_dat_index', 'dat_index', 'verify_categories'
+	]);
+	const results = runUcodeJson(ucode, `
+import { open, stat } from 'fs';
+const ASSETS_DIR = ${JSON.stringify(dir)};
+${source}
+function verify(kind, file, category) {
+	return verify_categories({ by_tag:{ ref:{ kind, file, category } } }).ok;
+}
+printf('%J', [dat_index(ASSETS_DIR + '/site', 'geosite').categories,
+	dat_index(ASSETS_DIR + '/unknown', 'geosite').ok, verify('geosite','site','openai@cn'),
+	verify('geoip','ip','telegram@cn'), verify('geoip','ip','telegram')]);`);
+	assert.deepEqual(results, [['openai', 'youtube'], false, true, false, true]);
+});
+
+test('a later successful operation clears only older Xray rollback warnings', { skip: !ucode }, () => {
+	const warning = 'daemon.err xray: Failed to reload GeoData after downloading assets, rolling back';
+	const ok = 'user.notice zarap: xray geodata verified';
+	const logs = [warning, [warning, ok].join('\n'), [warning, ok, warning].join('\n')];
+	const source = liftMany(readBackend(), ['geodata_rollback']);
+	const result = runUcodeJson(ucode, `${source}
+printf('%J', map(${JSON.stringify(logs)}, function(log) { return geodata_rollback(log); }));`);
+	assert.deepEqual(result, [true, false, true]);
 });

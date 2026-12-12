@@ -353,7 +353,7 @@ test('shows conditions by destination and hands them back untouched', async ({ p
 
   const conditioned = page.locator('#zarap-rules-body tr[data-rule="0"]');
   await expect(conditioned.locator('[data-field="destination"]'))
-    .toHaveText('youtube.com · Реклама · category-ads-all · 149.154.160.0/20 · порт 443, 1000:2000 · udp');
+    .toHaveText('youtube.com · Реклама [category-ads-all] · 149.154.160.0/20 · порт 443, 1000:2000 · udp');
   await expect(page.locator('#zarap-rules-body tr[data-rule="1"] [data-field="destination"]'))
     .toHaveText('любой адрес');
 
@@ -397,7 +397,7 @@ test('edits the destination of a rule and sends what was typed', async ({ page }
 
   // Записи нормализуются так же, как их принял бы роутер.
   await expect(rule.locator('[data-field="destination"]'))
-    .toHaveText('youtube.com, .googlevideo.com · Реклама · category-ads-all · 149.154.160.0/20 · порт 443, 1000:2000 · udp');
+    .toHaveText('youtube.com, .googlevideo.com · Реклама [category-ads-all] · 149.154.160.0/20 · порт 443, 1000:2000 · udp');
 
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   await expect(page.getByText('Конфигурация применена')).toBeVisible();
@@ -476,7 +476,7 @@ test('adds a rule set and points a rule at it', async ({ page }) => {
   await rule.getByRole('button', { name: 'Куда…' }).click();
   await page.locator('input[data-ruleset="rs_2"]').check();
   await page.locator('button[data-action="save-destination"]').click();
-  await expect(rule.locator('[data-field="destination"]')).toHaveText('Заблокированное · ru-blocked');
+  await expect(rule.locator('[data-field="destination"]')).toHaveText('Заблокированное [ru-blocked]');
 
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   await expect(page.getByText('Конфигурация применена')).toBeVisible();
@@ -1011,8 +1011,8 @@ test('searches, combines and removes categories across sources without changing 
   await source.getByRole('button', { name: 'Убрать google', exact: true }).click();
   await page.locator('[data-source="rs_3"] [value="telegram"]').check();
   await save.click();
-  await expect(first).toContainText('V2Fly GeoSite · youtube');
-  await expect(first).toContainText('V2Fly GeoIP · telegram');
+  await expect(first).toContainText('V2Fly GeoSite [youtube]');
+  await expect(first).toContainText('V2Fly GeoIP [telegram]');
   await expect(page.locator('tr[data-ruleset="rs_2"] [data-action="remove-ruleset"]')).toBeDisabled();
   await first.getByRole('button', { name: 'Куда…' }).click();
   await source.getByRole('button', { name: 'Убрать youtube' }).click();
@@ -1055,6 +1055,55 @@ test('an unused source loads on demand while refresh waits for an applied rule',
   await page.getByRole('button', { name: 'Загрузить категории' }).click();
   await page.locator('[data-source="rs_1"] [value="ru-blocked"]').check();
   await page.locator('[data-action="save-destination"]').click();
-  await expect(page.locator('#zarap-rules-body tr[data-rule="1"]')).toContainText('Список · ru-blocked');
+  await expect(page.locator('#zarap-rules-body tr[data-rule="1"]')).toContainText('Список [ru-blocked]');
   await expect(page.locator('#zarap-refresh-rulesets')).toBeDisabled();
+});
+
+test('category edits mark pending sources and keyboard selection keeps focus', async ({ page }) => {
+  await withActiveSource(page);
+  await openZarap(page);
+  const pending = page.locator('[data-field="ruleset-refresh-pending"]');
+  const rule = page.locator('#zarap-rules-body tr[data-rule="1"]');
+  const open = rule.getByRole('button', { name: 'Куда…' });
+  const box = page.locator('input[data-ruleset="rs_1"]');
+  const save = page.locator('[data-action="save-destination"]');
+  await expect(pending).toHaveCount(0);
+  await open.click();
+  await box.press('Space');
+  await expect(box).toBeFocused();
+  await expect(box).toBeChecked();
+  await save.click();
+  await expect(pending).toContainText('обновится то, что уже применено');
+  await page.locator('#zarap-refresh-rulesets').click();
+  await expect(pending).toBeVisible();
+  await open.click();
+  await page.getByRole('button', { name: 'Убрать category-ads-all' }).click();
+  await expect(box).not.toBeChecked();
+  await save.click();
+  await expect(pending).toHaveCount(0);
+});
+
+test('flags missing GeoIP attributes, preserves malformed labels and clears stale rollback warning', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__statusOverride = {
+      rulesets: [
+        { tag: 'rs_1', label: 'Домены', kind: 'geosite', url: 'https://example.test/a', size: 12, categories: ['telegram'], in_use: true },
+        { tag: 'rs_2', label: 'IP', kind: 'geoip', url: 'https://example.test/b', size: 12, categories: ['telegram'], in_use: true },
+        { tag: 'rs_3', label: 'Новый', kind: 'geoip', url: 'https://example.test/c', size: 12, categories: null, count: 0 }
+      ],
+      rules: [{ rule_sets: ['rs_1:telegram@cn', 'rs_2:telegram@cn', 'rs_1:a:b'], target: 'block' }],
+      geodata_rollback: true
+    };
+  });
+  await openZarap(page);
+  const warning = page.locator('#zarap-geodata-warning');
+  await expect(warning).toBeVisible();
+  await page.evaluate(() => { window.__statusOverride.geodata_rollback = false; });
+  await page.locator('#zarap-refresh-rulesets').click();
+  await expect(warning).toHaveCount(0);
+  const rule = page.locator('#zarap-rules-body tr[data-rule="0"]');
+  await expect(rule).toContainText('Домены [a:b]');
+  await rule.getByRole('button', { name: 'Куда…' }).click();
+  await expect(page.locator('[data-source="rs_1"] [aria-label="Убрать telegram@cn"]')).not.toContainText('нет в файле');
+  await expect(page.locator('[data-source="rs_2"] [aria-label="Убрать telegram@cn"]')).toContainText('нет в файле');
 });

@@ -2071,6 +2071,19 @@ function recent_failures(log) {
 	return { connection: false, unresolved: '' };
 }
 
+// logread отдаёт строки от старых к новым. Успешная операция Zarap
+// закрывает прежнее предупреждение, но не маскирует следующий откат.
+function geodata_rollback(log) {
+	let warning = false;
+	for (let line in split(lc(log || ''), '\n')) {
+		if (index(line, 'failed to reload geodata after downloading assets, rolling back') >= 0)
+			warning = true;
+		else if (match(line, /zarap: xray geodata verified$/))
+			warning = false;
+	}
+	return warning;
+}
+
 function xray_test(path) {
 	return system(['/usr/bin/env', 'XRAY_LOCATION_ASSET=' + ASSETS_DIR, '/usr/bin/xray', 'run', '-test', '-c', path]);
 }
@@ -2153,15 +2166,21 @@ function read_dat_index(fd, size, kind) {
 		if (!buf || ord(buf, 0) != 10)
 			return invalid;
 		let len = dat_varint(buf, c);
+		if (!len)
+			return invalid;
 		let end = c.i + len;
-		if (!len || pos + end > size || ord(buf, c.i++) != 10)
+		if (pos + end > size || ord(buf, c.i++) != 10)
 			return invalid;
 		let n = dat_varint(buf, c);
-		if (!n || n > 64 || c.i + n > end || c.i + n > length(buf))
+		if (!n || c.i + n > end)
 			return invalid;
-		let name = lc(substr(buf, c.i, n));
-		if (!match(name, /^[a-z0-9_!@.-]+$/))
-			return input_error('Недопустимое имя категории в .dat');
+		// В сторонних базах бывают неподдерживаемые имена. Не читаем
+		// длинное имя целиком и не отбрасываем соседние категории.
+		let name = n <= 64 ? lc(substr(buf, c.i, n)) : '';
+		if (!match(name, /^[a-z0-9_!@.-]+$/)) {
+			pos += end;
+			continue;
+		}
 		names[name] = true;
 		c.i += n;
 		// В первом элементе Domain — type или value, у CIDR — байты IP.
@@ -2177,6 +2196,8 @@ function read_dat_index(fd, size, kind) {
 	}
 	if (!count)
 		return invalid;
+	if (!length(keys(names)))
+		return input_error('В файле нет поддерживаемых категорий');
 	return { ok: true, categories: sort(keys(names)), size: size };
 }
 
@@ -2201,7 +2222,8 @@ function verify_categories(plan) {
 			for (let name in info.categories)
 				indexes[rs.file][name] = true;
 		}
-		if (!indexes[rs.file][rs.category] && !indexes[rs.file][split(rs.category, '@')[0]])
+		if (!indexes[rs.file][rs.category] &&
+			!(rs.kind == 'geosite' && indexes[rs.file][split(rs.category, '@')[0]]))
 			return input_error('В файле .dat отсутствует категория ' + ref);
 	}
 	return { ok: true };
@@ -2210,6 +2232,32 @@ function verify_categories(plan) {
 function fresh_preview(path) {
 	let info = stat(path);
 	return info && info.size > 0 && info.mtime >= time() - 900;
+}
+
+function cached_dat(path, saved) {
+	if (!saved || saved.legacy || !(stat(path)?.size > 0))
+		return null;
+	let info = dat_index(path, saved.kind);
+	return info.ok ? info : null;
+}
+
+function overlay_free() {
+	for (let line in split(capture('/bin/df -k /overlay').output, '\n')) {
+		let fields = split(trim(line), /[ \t]+/);
+		if (length(fields) >= 4 && match(fields[3], /^[0-9]+$/))
+			return int(fields[3]) * 1024;
+	}
+	return null;
+}
+
+// На /overlay оставляем 1 МиБ под конфигурацию и откат. Пересчитываем
+// перед каждым файлом, поскольку в одном применении может быть несколько баз.
+function dat_limit(preview) {
+	let max_bytes = 32 * 1024 * 1024;
+	let free = preview ? null : overlay_free();
+	if (free == null || free >= max_bytes + 1048576)
+		return max_bytes;
+	return free > 1048576 ? free - 1048576 : 0;
 }
 
 // Первичное скачивание и принудительное обновление .dat-файлов.
@@ -2232,23 +2280,24 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created, prev
 	let known = {};
 	if (!force)
 		for (let rs in saved_rulesets())
-			if (!rs.legacy)
-				known[rs.url] = true;
+			known[rs.url] = rs;
 	let pending = [];
 	for (let asset in assets) {
 		let path = dir + '/' + asset.file;
-		if (!force && known[asset.url] && stat(path)?.size > 0)
+		if (!force && cached_dat(path, known[asset.url]))
 			continue;
 		let cached = PREVIEW_DIR + '/' + asset.file;
 		if (!force && created != null && fresh_preview(cached)) {
 			let tmp = dir + '/.' + asset.file + '.tmp';
 			unlink(tmp);
-			if (system(['/bin/cp', cached, tmp]) != 0 || !rename(tmp, path)) {
+			if (stat(cached)?.size > dat_limit(false))
+				return result_error('Недостаточно места на /overlay для сохранения файла .dat');
+			if (system(['/bin/cp', cached, tmp]) != 0 || !chmod(tmp, 0644) || !rename(tmp, path)) {
 				unlink(tmp);
 				return result_error('Не удалось сохранить файл .dat. Проверьте свободное место на роутере.');
 			}
 			push(created, asset.file);
-			unlink(cached);
+			// Копия в RAM нужна для повтора вплоть до успешного применения.
 			continue;
 		}
 		push(pending, asset);
@@ -2328,8 +2377,12 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created, prev
 		let tmp = dir + '/.' + asset.file + '.tmp';
 		unlink(tmp);
 		let cmd = ['/usr/bin/curl', '-fsSL', '--proto', '=https', '--globoff', '--connect-timeout', '15', '--max-time', '90'];
-		if (preview)
-			push(cmd, '--max-filesize', '33554432');
+		let limit = dat_limit(preview);
+		if (!limit) {
+			failed_msg = 'Недостаточно места на /overlay для загрузки файла .dat';
+			break;
+		}
+		push(cmd, '--max-filesize', '' + limit);
 		if (proxy_url) {
 			push(cmd, '--proxy');
 			push(cmd, proxy_url);
@@ -2339,13 +2392,15 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created, prev
 		push(cmd, asset.url);
 
 		let code = system(cmd);
-		if (code != 0 || !(stat(tmp)?.size > 0)) {
+		let bytes = stat(tmp)?.size || 0;
+		if (code != 0 || !bytes || bytes > limit) {
+			let too_big = code == 63 || bytes > limit;
 			unlink(tmp);
-			failed_msg = code == 63 ? 'Файл .dat превышает лимит 32 МиБ' : 'Не удалось скачать список ' + asset.file + ' (' + asset.url + ')';
+			failed_msg = too_big ? 'Файл .dat превышает лимит загрузки (' + limit + ' байт)' :
+				'Не удалось скачать список ' + asset.file + ' (' + asset.url + ')';
 			break;
 		}
-		chmod(tmp, 0644);
-		if (!rename(tmp, dir + '/' + asset.file)) {
+		if (!chmod(tmp, 0644) || !rename(tmp, dir + '/' + asset.file)) {
 			unlink(tmp);
 			failed_msg = 'Не удалось сохранить список ' + asset.file + ' в ' + dir;
 			break;
@@ -2371,9 +2426,13 @@ function inspect_ruleset(args) {
 		return validated;
 	let rs = validated.rulesets[0];
 	let file = asset_filename(rs.url);
-	for (let saved in saved_rulesets())
-		if (saved.url == rs.url && access(ASSETS_DIR + '/' + file))
-			return dat_index(ASSETS_DIR + '/' + file, rs.kind);
+	for (let saved in saved_rulesets()) {
+		if (saved.url != rs.url || saved.kind != rs.kind)
+			continue;
+		let info = cached_dat(ASSETS_DIR + '/' + file, saved);
+		if (info)
+			return info;
+	}
 
 	let via = validate_outbounds(args.ruleset_detour && args.ruleset_detour != 'direct' ? args.outbounds : []);
 	if (!via.ok)
@@ -2386,8 +2445,11 @@ function inspect_ruleset(args) {
 		return route;
 
 	let path = PREVIEW_DIR + '/' + file;
-	if (fresh_preview(path))
-		return dat_index(path, rs.kind);
+	if (fresh_preview(path)) {
+		let cached = dat_index(path, rs.kind);
+		if (cached.ok)
+			return cached;
+	}
 	let used = 0;
 	for (let name in (lsdir(PREVIEW_DIR) || [])) {
 		let old = PREVIEW_DIR + '/' + name;
@@ -3001,13 +3063,7 @@ function cache_state() {
 	for (let entry in (lsdir(ASSETS_DIR) || []))
 		if (match(entry, /\.dat$/))
 			size += stat(ASSETS_DIR + '/' + entry)?.size || 0;
-	let free = 0;
-	for (let line in split(capture('/bin/df -k /overlay').output, '\n')) {
-		let fields = split(trim(line), /[ \t]+/);
-		if (length(fields) >= 4 && match(fields[3], /^[0-9]+$/))
-			free = int(fields[3]) * 1024;
-	}
-	return { size: size, free: free };
+	return { size: size, free: overlay_free() || 0 };
 }
 
 // Сколько доменов уезжает в наш резолвер: столько строк пересылки получит
@@ -3138,7 +3194,7 @@ function status() {
 		routing: health.routing,
 		outbounds: listed,
 		rulesets: listed_sets,
-		geodata_rollback: index(recent_log, 'failed to reload geodata after downloading assets, rolling back') >= 0,
+		geodata_rollback: geodata_rollback(recent_log),
 		legacy_srs: policy.legacy,
 		ruleset_detour: ruleset_detour,
 		ruleset_detour_missing: ruleset_detour_missing,
@@ -3422,6 +3478,8 @@ const methods = {
 			let lock = acquire_lock();
 			if (!lock) return result_error('Другая операция Zarap уже выполняется');
 			let result = apply_configuration(request.args || {});
+			if (result.ok)
+				system(['/usr/bin/logger', '-t', 'zarap', 'xray geodata verified']);
 			release_lock(lock);
 			return result;
 		}
@@ -3460,6 +3518,8 @@ const methods = {
 			let lock = acquire_lock();
 			if (!lock) return result_error('Другая операция Zarap уже выполняется');
 			let result = refresh_rulesets();
+			if (result.ok)
+				system(['/usr/bin/logger', '-t', 'zarap', 'xray geodata verified']);
 			release_lock(lock);
 			return result;
 		}
