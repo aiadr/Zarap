@@ -26,14 +26,19 @@ endef
 define Package/luci-app-zarap/prerm
 #!/bin/sh
 [ -n "$$IPKG_INSTROOT" ] && exit 0
-for key in ra dhcpv6 ndp; do
-	saved="$$(uci -q get "zarap.main.saved_$$key")"
-	if [ -z "$$saved" ]; then
-		uci -q delete "dhcp.lan.$$key"
-	else
-		uci -q set "dhcp.lan.$$key=$$saved"
-	fi
-done
+if [ "$$(uci -q get zarap.main.ipv6_taken)" = 1 ] ||
+   uci -q get zarap.main.saved_ra >/dev/null ||
+   uci -q get zarap.main.saved_dhcpv6 >/dev/null ||
+   uci -q get zarap.main.saved_ndp >/dev/null; then
+	for key in ra dhcpv6 ndp; do
+		saved="$$(uci -q get "zarap.main.saved_$$key")"
+		if [ -z "$$saved" ]; then
+			uci -q delete "dhcp.lan.$$key"
+		else
+			uci -q set "dhcp.lan.$$key=$$saved"
+		fi
+	done
+fi
 section="$$(uci -q show dhcp | sed -n 's/^dhcp\.\([^.=]*\)=dnsmasq$$/\1/p' | head -n 1)"
 if [ -n "$$section" ]; then
 	# При полном перехвате отсутствие saved_dns_* тоже часть снимка.

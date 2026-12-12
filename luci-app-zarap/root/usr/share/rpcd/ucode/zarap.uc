@@ -1669,13 +1669,22 @@ function configure_uci(uci, outbounds, rules, final, enabled, clients, rulesets,
 	// This holds whether or not Zarap is enabled, to match the blanket IPv6
 	// reject in the kill switch chain — restoring advertisement while that rule
 	// stands would hand out addresses that cannot work.
-	for (let key in ['ra', 'dhcpv6', 'ndp']) {
-		let previous = uci.get('dhcp', 'lan', key);
-		// Recorded once, on the first apply, so removing the package can put
-		// back what the router had rather than a guess at the default.
-		if (uci.get('zarap', 'main', 'saved_' + key) == null)
-			uci.set('zarap', 'main', 'saved_' + key, previous == null ? '' : previous);
-		uci.set('dhcp', 'lan', key, 'disabled');
+	if (uci.get('dhcp', 'lan') != null) {
+		// libuci удаляет пустые строки. Отсутствие ключа тоже часть снимка.
+		// В старых версиях о снимке говорит любой сохранённый параметр.
+		let taken = uci.get('zarap', 'main', 'ipv6_taken') == '1' ||
+			uci.get('zarap', 'main', 'saved_ra') != null ||
+			uci.get('zarap', 'main', 'saved_dhcpv6') != null ||
+			uci.get('zarap', 'main', 'saved_ndp') != null;
+		for (let key in ['ra', 'dhcpv6', 'ndp']) {
+			if (!taken) {
+				let previous = uci.get('dhcp', 'lan', key);
+				if (previous != null)
+					uci.set('zarap', 'main', 'saved_' + key, previous);
+			}
+			uci.set('dhcp', 'lan', key, 'disabled');
+		}
+		uci.set('zarap', 'main', 'ipv6_taken', '1');
 	}
 	configure_dnsmasq(uci, rules, enabled, resolve_all, previous_rules);
 	uci.set('zarap', 'main', 'enabled', enabled ? '1' : '0');

@@ -47,10 +47,30 @@ function apply(enabled, resolve_all, rules, sets, clients) {
 	for (let name in ['zarap', 'dhcp', 'xray'])
 		if (!u.commit(name)) die('commit failed: ' + name);
 	let c = cursor();
-	return { dns: c.get_all('dhcp', 'dns'), main: c.get_all('zarap', 'main') };
+	return { dns: c.get_all('dhcp', 'dns'), lan: c.get_all('dhcp', 'lan'), main: c.get_all('zarap', 'main') };
 }
 ${script}`);
 	}
+
+	test('repeated applies preserve absent IPv6 settings, explicit values and older snapshots', t => {
+		for (const [main, lan, saved] of [
+			['', '', {}],
+			['', 'option ra server\noption dhcpv6 disabled', { saved_ra: 'server', saved_dhcpv6: 'disabled' }],
+			['option saved_ndp relay', 'option ndp disabled\noption ra disabled\noption dhcpv6 disabled', { saved_ndp: 'relay' }]
+		]) {
+			const snapshots = run(t, 'config zarap main\n' + main, 'config dnsmasq dns\nconfig dhcp lan\n' + lan, `
+let on = apply(true, false, [], []);
+let off = apply(false, false, [], []);
+printf('%J', [on, off]);`);
+			for (const snapshot of snapshots) {
+				assert.equal(snapshot.main.ipv6_taken, '1');
+				for (const key of ['ra', 'dhcpv6', 'ndp']) {
+					assert.equal(snapshot.lan[key], 'disabled');
+					assert.equal(snapshot.main['saved_' + key], saved['saved_' + key]);
+				}
+			}
+		}
+	});
 
 	test('legacy DNS can be retained during disable but is never used to start Xray', t => {
 		const result = run(t, `config zarap main
