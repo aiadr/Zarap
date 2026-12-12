@@ -1113,7 +1113,7 @@ function ruleRow(rule, index, owner) {
 
 const DAT_PRESETS = [
 	{ label: 'V2Fly GeoSite', kind: 'geosite', url: 'https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat' },
-	{ label: 'V2Fly GeoIP', kind: 'geoip', url: 'https://github.com/v2fly/geoip/releases/latest/download/geoip.dat' }
+	{ label: 'Xray GeoIP Lite', kind: 'geoip', url: 'https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geoip-lite.dat' }
 ];
 
 async function addSource(source) {

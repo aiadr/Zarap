@@ -1012,7 +1012,7 @@ test('searches, combines and removes categories across sources without changing 
   await page.locator('[data-source="rs_3"] [value="telegram"]').check();
   await save.click();
   await expect(first).toContainText('V2Fly GeoSite [youtube]');
-  await expect(first).toContainText('V2Fly GeoIP [telegram]');
+  await expect(first).toContainText('Xray GeoIP Lite [telegram]');
   await expect(page.locator('tr[data-ruleset="rs_2"] [data-action="remove-ruleset"]')).toBeDisabled();
   await first.getByRole('button', { name: 'Куда…' }).click();
   await source.getByRole('button', { name: 'Убрать youtube' }).click();
@@ -1022,13 +1022,37 @@ test('searches, combines and removes categories across sources without changing 
   await save.click();
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   const calls = await page.evaluate(() => window.__rpcCalls);
-  expect(calls.filter(c => c.method === 'inspect_ruleset')).toHaveLength(2);
+  expect(calls.filter(c => c.method === 'inspect_ruleset').map(c => c.args.slice(0, 2))).toEqual([
+    ['https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat', 'geosite'],
+    ['https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geoip-lite.dat', 'geoip']
+  ]);
   const applied = applyArgs(calls.find(c => c.method === 'apply'));
   expect(applied.rules[1].rule_sets).toEqual(['rs_2:youtube', 'rs_2:openai', 'rs_3:telegram']);
   expect(applied.rules[0].rule_sets).toEqual(['rs_2:google']);
   expect(applied.rulesets).toHaveLength(3);
   for (const item of applied.rulesets)
     expect(Object.keys(item).sort()).toEqual(['kind', 'label', 'tag', 'url']);
+});
+
+test('adding GeoIP Lite preserves an existing V2Fly source and its country rule', async ({ page }) => {
+  const saved = { tag: 'rs_1', label: 'V2Fly GeoIP', kind: 'geoip',
+    url: 'https://github.com/v2fly/geoip/releases/latest/download/geoip.dat' };
+  await page.addInitScript(source => {
+    window.__statusOverride = {
+      rulesets: [{ ...source, categories: ['us'], size: 1024, in_use: true }],
+      rules: [{ rule_sets: ['rs_1:us'], target: 'out_1' }]
+    };
+  }, saved);
+  await openZarap(page);
+  await page.getByRole('button', { name: '+ Xray GeoIP Lite' }).click();
+  await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('Xray GeoIP Lite');
+  await page.getByRole('button', { name: 'Сохранить и применить' }).click();
+  const applied = applyArgs(await page.evaluate(() => window.__rpcCalls.find(c => c.method === 'apply')));
+  expect(applied.rulesets).toEqual([saved, {
+    tag: 'rs_2', label: 'Xray GeoIP Lite', kind: 'geoip',
+    url: 'https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geoip-lite.dat'
+  }]);
+  expect(applied.rules[0].rule_sets).toEqual(['rs_1:us']);
 });
 
 test('failed preview is retryable and does not create an empty source', async ({ page }) => {
