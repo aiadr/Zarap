@@ -172,31 +172,31 @@ describe('rule_conditions', { skip: !ucode && 'no ucode interpreter available' }
 			assert.equal(validate([{ clients: [TABLET], target }]).ok, true);
 	});
 
-	test('a ruleset needs a name, https address, kind and category', () => {
+	test('sources are unique by HTTPS URL and categories belong to rules', () => {
 		const good = rulesets([{
 			tag: 'rs_1', label: 'YouTube',
 			url: 'https://example.org/geosite.dat',
-			kind: 'geosite', category: 'youtube'
+			kind: 'geosite'
 		}, {
 			tag: 'rs_2', label: 'Telegram IP',
 			url: 'https://example.org/geoip.dat',
-			kind: 'geoip', category: 'telegram'
+			kind: 'geoip'
 		}]);
 		assert.equal(good.ok, true, JSON.stringify(good));
 		assert.equal('detour' in good.rulesets[0], false);
 		assert.equal('update_interval' in good.rulesets[0], false);
 		assert.equal(good.rulesets[0].kind, 'geosite');
-		assert.equal(good.rulesets[0].category, 'youtube');
+		assert.ok(!('category' in good.rulesets[0]));
 		assert.equal(good.rulesets[1].kind, 'geoip');
-		assert.equal(good.rulesets[1].category, 'telegram');
+		assert.ok(!('category' in good.rulesets[1]));
 
-		assert.ok(rulesets([{ tag: 'ads', url: 'https://example.org/a.dat', category: 'ads' }]).error.includes('Некорректное имя'));
-		assert.ok(rulesets([{ tag: 'rs_1', url: 'http://example.org/a.dat', category: 'ads' }]).error.includes('https://'));
-		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.SRS?v=2', category: 'ads' }]).error.includes('.srs'));
-		assert.ok(rulesets([{ tag: 'rs_1', url: 'example.org/a.dat', category: 'ads' }]).error.includes('https://'));
-		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.dat', kind: 'domain', category: 'ads' }]).error.includes('geosite'));
-		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.dat', kind: 'geosite', category: '' }]).error.includes('категорию'));
-		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.dat', kind: 'geosite', category: 'bad cat!' }]).error.includes('категорию'));
+		assert.ok(rulesets([{ tag: 'ads', url: 'https://example.org/a.dat' }]).error.includes('Некорректное имя'));
+		assert.ok(rulesets([{ tag: 'rs_1', url: 'http://example.org/a.dat' }]).error.includes('https://'));
+		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.SRS?v=2' }]).error.includes('.srs'));
+		assert.ok(rulesets([{ tag: 'rs_1', url: 'example.org/a.dat' }]).error.includes('https://'));
+		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.dat', kind: 'domain' }]).error.includes('geosite'));
+		assert.match(rulesets([good.rulesets[0], { ...good.rulesets[0], tag: 'rs_2' }]).error, /уже добавлен/);
+		assert.match(rulesets([{ ...good.rulesets[0], category: 'ads' }]).error, /в правиле/);
 	});
 
 	test('one schedule answers for every list', () => {
@@ -219,7 +219,11 @@ describe('rule_conditions', { skip: !ucode && 'no ucode interpreter available' }
 
 	test('a rule points only at a declared set', () => {
 		assert.ok(validate([{ rule_sets: ['rs_1'], target: 'out_1' }]).error.includes('несуществующий набор'));
-		assert.equal(validate([{ rule_sets: ['rs_1'], target: 'out_1' }], { out_1: true }, { rs_1: true }).ok, true);
+		for (const ref of ['rs_1', 'rs_1:', 'rs_1:a:b', 'rs_1:bad cat', 'rs_1:../x', 'rs_1:' + 'a'.repeat(65)])
+			assert.match(validate([{ rule_sets: [ref], target: 'out_1' }], { out_1: true }, { rs_1: true }).error, /категорию/);
+		const result = validate([{ rule_sets: ['rs_1:YouTube', 'rs_1:openai'], target: 'out_1' }],
+			{ out_1: true }, { rs_1: true });
+		assert.deepEqual(result.rules[0].rule_sets, ['rs_1:youtube', 'rs_1:openai']);
 	});
 
 	test('a failed start names the rule sets as a suspect', () => {

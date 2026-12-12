@@ -12,6 +12,7 @@ const CONFIG = '/etc/zarap/xray.json';
 // постоянном разделе, чтобы переживать перезагрузку; xray обновляет файлы
 // через встроенный блок geodata и горячо перечитывает их без рестарта.
 const ASSETS_DIR = '/etc/zarap/assets';
+const PREVIEW_DIR = '/var/run/zarap-preview';
 const ASSETS_BACKUP_DIR = '/etc/zarap/.assets.bak';
 const CONFIG_TMP = '/etc/zarap/.xray.tmp.json';
 const FETCH_CONFIG_TMP = '/tmp/zarap-fetch-xray.json';
@@ -406,17 +407,14 @@ function valid_ruleset_tag(tag) {
 	return !!match(tag || '', /^rs_[0-9]+$/);
 }
 
-// Секция ruleset описывает .dat-файл и категорию (тег) внутри него, которые
-// использует xray-core (geosite для доменов, geoip для IP). Автообновление
-// делает встроенный модуль geodata самого xray (требует HTTPS и расширение .dat),
-// а через какое подключение качать — выбирается один раз в main.ruleset_detour.
+// Источник описывается один раз. В правилах храним ссылки rs_N:категория.
 function validate_rulesets(input) {
 	if (input == null)
 		input = [];
 	if (type(input) != 'array')
 		return input_error('Список наборов правил имеет неверный формат');
 
-	let taken = {}, result = [];
+	let taken = {}, urls = {}, result = [];
 	for (let entry in input) {
 		let tag = trim('' + (entry?.tag || ''));
 		if (!valid_ruleset_tag(tag))
@@ -437,9 +435,11 @@ function validate_rulesets(input) {
 		if (kind != 'geosite' && kind != 'geoip')
 			return input_error('Тип набора ' + tag + ' должен быть geosite (домены) или geoip (IP)');
 
-		let category = lc(trim('' + (entry?.category || '')));
-		if (!match(category, /^[a-z0-9_!@.-]{1,64}$/))
-			return input_error('Укажите категорию (тег) внутри .dat-файла для набора ' + tag + ', например youtube или ru-blocked');
+		if (urls[url])
+			return input_error('Этот источник уже добавлен. Выберите категории в правиле.');
+		urls[url] = true;
+		if (entry?.category)
+			return input_error('Категории задаются в правиле. Обновите страницу Zarap.');
 
 		let label = trim(replace('' + (entry?.label || ''), /[[:cntrl:]]/g, ''));
 		if (length(label) > 64)
@@ -447,7 +447,7 @@ function validate_rulesets(input) {
 
 		push(result, {
 			tag: tag, label: label, url: url,
-			kind: kind, category: category
+			kind: kind
 		});
 	}
 	return { ok: true, rulesets: result };
@@ -646,10 +646,13 @@ function validate_rules(input, tags, declared) {
 		}
 
 		let sets = validate_rule_list(entry?.rule_sets, 'наборы правил', function(value) {
-			let tag = trim('' + (value || ''));
+			let ref = lc(trim('' + (value || '')));
+			let tag = split(ref, ':')[0];
 			if (!valid_ruleset_tag(tag) || !declared[tag])
 				return { error: 'Правило ссылается на несуществующий набор правил: ' + (tag || '—') };
-			return { value: tag };
+			if (!match(ref, /^rs_[0-9]+:[a-z0-9_!@.-]{1,64}$/))
+				return { error: 'Укажите категорию источника ' + tag + ' в правиле' };
+			return { value: ref };
 		});
 		if (sets.error)
 			return input_error(sets.error);
@@ -832,39 +835,35 @@ function asset_filename(url) {
 	return sprintf('dat_%08x%08x.dat', h1, h2);
 }
 
-// Выбирает используемые правилами списки .dat и дедуплицирует файлы по URL:
-// два списка с разными категориями из одного geosite.dat скачивают один файл.
+// Одна загрузка на URL, отдельное выражение Xray на каждую пару источник/категория.
 function ruleset_plan(rules, rulesets) {
 	let used = {};
-	for (let rule in (rules || []))
-		for (let tag in (rule.rule_sets || []))
-			used[tag] = true;
-
-	let file_by_url = {}, by_tag = {}, assets = [], used_rulesets = [];
+	for (let rule in (rules || [])) {
+		for (let ref in (rule.rule_sets || [])) {
+			let tag = split(ref, ':')[0];
+			if (!used[tag])
+				used[tag] = {};
+			used[tag][ref] = true;
+		}
+	}
+	let by_tag = {}, assets = [], files = {};
 	for (let rs in (rulesets || [])) {
 		if (!used[rs.tag])
 			continue;
-		let file = file_by_url[rs.url];
-		if (!file) {
-			file = asset_filename(rs.url);
-			file_by_url[rs.url] = file;
+		let file = asset_filename(rs.url);
+		if (!files[file]) {
+			files[file] = true;
 			push(assets, { url: rs.url, file: file });
 		}
-		let kind = rs.kind || 'geosite';
-		let category = rs.category || '';
-		let entry = {
-			tag: rs.tag,
-			label: rs.label || '',
-			url: rs.url,
-			kind: kind,
-			category: category,
-			file: file,
-			expr: 'ext:' + file + ':' + category
-		};
-		by_tag[rs.tag] = entry;
-		push(used_rulesets, entry);
+		for (let ref in keys(used[rs.tag])) {
+			let category = split(ref, ':')[1];
+			by_tag[ref] = {
+				tag: rs.tag, kind: rs.kind, file: file, category: category,
+				expr: 'ext:' + file + ':' + category
+			};
+		}
 	}
-	return { by_tag: by_tag, assets: assets, used_rulesets: used_rulesets };
+	return { by_tag: by_tag, assets: assets };
 }
 
 // Одна секция rule становится группой соседних правил xray-core: домены
@@ -1612,7 +1611,7 @@ function configure_uci(uci, outbounds, rules, final, enabled, clients, rulesets,
 	// индивидуального update_interval исчезают вместе с секцией.
 	for (let ruleset in rulesets) {
 		uci.set('zarap', ruleset.tag, 'ruleset');
-		for (let key in ['label', 'url', 'kind', 'category'])
+		for (let key in ['label', 'url', 'kind'])
 			uci.set('zarap', ruleset.tag, key, '' + ruleset[key]);
 	}
 	for (let rule in rules) {
@@ -1765,13 +1764,11 @@ function saved_rules() {
 			if (mac)
 				push(clients, mac);
 		}
-		// Written by hand into /etc/config/zarap, a condition can be anything;
-		// what does not normalise is dropped rather than carried into the
-		// generator, which would put it in front of xray-core unchecked.
+		// Ссылки на категории сохраняем до проверки в validate_rules.
+		// Потеря ссылки могла бы превратить правило в безусловное.
 		let domains = [], sets = [], ranges = [], ports = [];
 		for (let value in uci_list(section.rule_set))
-			if (valid_ruleset_tag(trim('' + value)))
-				push(sets, trim('' + value));
+			push(sets, lc(trim('' + value)));
 		for (let value in uci_list(section.domain)) {
 			let checked = normalize_domain(value);
 			if (!checked.error)
@@ -1893,17 +1890,41 @@ function guarded_macs(rules) {
 // нужны для отката, синхронизации kill switch и очистки прежних DNS-записей.
 function saved_policy() {
 	let rules = saved_rules(), rulesets = [], removed = {};
+	let canonical = {}, sources = {}, old_refs = {};
 	for (let rs in saved_rulesets()) {
-		if (rs.legacy)
+		if (rs.legacy) {
 			removed[rs.tag] = true;
-		else
-			push(rulesets, rs);
+			continue;
+		}
+		// В старой схеме каждый тег соответствовал одной категории. Не
+		// объединяем домены и IP даже у вручную отредактированных секций.
+		let key = rs.kind + ':' + rs.url;
+		if (!canonical[key]) {
+			canonical[key] = rs.tag;
+			push(rulesets, { tag: rs.tag, label: rs.label, url: rs.url, kind: rs.kind });
+		}
+		sources[rs.tag] = canonical[key];
+		if (rs.category)
+			old_refs[rs.tag] = canonical[key] + ':' + rs.category;
 	}
 	let kept = [], legacy = { lists: keys(removed), trimmed: [], blocked: [], dropped: 0 };
 	for (let rule in rules) {
-		let sets = filter(rule.rule_sets, function(tag) { return !removed[tag]; });
-		if (length(sets) != length(rule.rule_sets)) {
-			rule.rule_sets = sets;
+		let sets = [], seen = {}, lost_srs = false;
+		for (let ref in rule.rule_sets) {
+			let tag = split(ref, ':')[0];
+			if (removed[tag]) {
+				lost_srs = true;
+				continue;
+			}
+			// Не теряем повреждённые ссылки: validate_rules() отклонит их
+			// вместо превращения правила в безусловное.
+			let mapped = old_refs[ref] || (sources[tag] ? sources[tag] + substr(ref, length(tag)) : ref);
+			if (!seen[mapped])
+				push(sets, mapped);
+			seen[mapped] = true;
+		}
+		rule.rule_sets = sets;
+		if (lost_srs) {
 			// Домены, IP и списки — альтернативные назначения. Порты и
 			// протокол только уточняют их и сами заменить список не могут.
 			if (length(sets) || length(rule.domains) || length(rule.ip_cidr))
@@ -2028,8 +2049,8 @@ function check_runtime(enabled, wait_seconds) {
 // отказ, который выглядит как полное здоровье. Соединения устанавливаются,
 // ошибок нет, статус говорит «работает» — и ничего не работает. Один рабочий
 // день ушёл на то, чтобы догадаться до строчки, которую программа знала.
-function recent_failures() {
-	let output = lc(capture('/sbin/logread -e xray -l 80').output);
+function recent_failures(log) {
+	let output = lc(log || '');
 	// «… failed to dial …: lookup cdn1.aidar.one: i/o timeout»,
 	// «… lookup cdn1.aidar.one on 1.1.1.1:53: no such host»,
 	// «… app/dns: failed to lookup cdn1.aidar.one: …».
@@ -2090,11 +2111,14 @@ function restore_assets(files) {
 	for (let name in (files || []))
 		if (!rename(ASSETS_BACKUP_DIR + '/' + name, ASSETS_DIR + '/' + name))
 			ok = false;
-	clear_assets_backup();
+	if (ok)
+		clear_assets_backup();
 	return ok;
 }
 
 function cleanup_stale_assets(assets) {
+	for (let name in (lsdir(PREVIEW_DIR) || []))
+		unlink(PREVIEW_DIR + '/' + name);
 	let keep = {};
 	for (let asset in (assets || []))
 		keep[asset.file] = true;
@@ -2103,17 +2127,105 @@ function cleanup_stale_assets(assets) {
 			unlink(ASSETS_DIR + '/' + entry);
 }
 
+// GeoSiteList и GeoIPList — последовательность protobuf-записей с полем
+// country_code. Читаем лишь заголовки, пропуская домены и подсети через seek.
+function dat_varint(buf, cursor) {
+	let value = 0;
+	for (let shift = 0; shift <= 28 && cursor.i < length(buf); shift += 7) {
+		let b = ord(buf, cursor.i++);
+		value |= (b & 127) << shift;
+		if (b < 128)
+			return value;
+	}
+	return null;
+}
+
+function read_dat_index(fd, size, kind) {
+	let names = {}, pos = 0, count = 0;
+	let invalid = input_error('Некорректный или неполный файл .dat');
+	while (pos < size) {
+		if (++count > 8192)
+			return input_error('В файле больше 8192 категорий');
+		if (!fd.seek(pos))
+			return invalid;
+		let buf = fd.read(128);
+		let c = { i: 1 };
+		if (!buf || ord(buf, 0) != 10)
+			return invalid;
+		let len = dat_varint(buf, c);
+		let end = c.i + len;
+		if (!len || pos + end > size || ord(buf, c.i++) != 10)
+			return invalid;
+		let n = dat_varint(buf, c);
+		if (!n || n > 64 || c.i + n > end || c.i + n > length(buf))
+			return invalid;
+		let name = lc(substr(buf, c.i, n));
+		if (!match(name, /^[a-z0-9_!@.-]+$/))
+			return input_error('Недопустимое имя категории в .dat');
+		names[name] = true;
+		c.i += n;
+		// В первом элементе Domain — type или value, у CIDR — байты IP.
+		if (c.i < end && ord(buf, c.i++) == 18) {
+			let child = dat_varint(buf, c);
+			if (!child || c.i + child > end || c.i >= length(buf))
+				return invalid;
+			let field = ord(buf, c.i);
+			if (kind == 'geoip' ? field != 10 : (field != 8 && field != 18))
+				return input_error('Содержимое .dat не соответствует выбранному типу ' + kind);
+		}
+		pos += end;
+	}
+	if (!count)
+		return invalid;
+	return { ok: true, categories: sort(keys(names)), size: size };
+}
+
+function dat_index(path, kind) {
+	let fd = open(path, 'r');
+	if (!fd)
+		return input_error('Файл .dat недоступен');
+	let result = read_dat_index(fd, stat(path)?.size || 0, kind);
+	fd.close();
+	return result;
+}
+
+function verify_categories(plan) {
+	let indexes = {};
+	for (let ref in keys(plan.by_tag || {})) {
+		let rs = plan.by_tag[ref];
+		if (!indexes[rs.file]) {
+			let info = dat_index(ASSETS_DIR + '/' + rs.file, rs.kind);
+			if (!info.ok)
+				return info;
+			indexes[rs.file] = {};
+			for (let name in info.categories)
+				indexes[rs.file][name] = true;
+		}
+		if (!indexes[rs.file][rs.category] && !indexes[rs.file][split(rs.category, '@')[0]])
+			return input_error('В файле .dat отсутствует категория ' + ref);
+	}
+	return { ok: true };
+}
+
+function fresh_preview(path) {
+	let info = stat(path);
+	return info && info.size > 0 && info.mtime >= time() - 900;
+}
+
 // Первичное скачивание и принудительное обновление .dat-файлов.
 // При detour == 'direct' качает curl напрямую; при detour == 'out_N' поднимает
 // короткоживущий xray с SOCKS5 на 127.0.0.1:17893 и качает через него.
-function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
+function fetch_assets(assets, outbounds, detour, bootstrap, force, created, preview) {
 	if (!length(assets || []))
 		return { ok: true, downloaded: 0 };
 
-	mkdir('/etc/zarap');
-	chmod('/etc/zarap', 0700);
-	mkdir(ASSETS_DIR);
-	chmod(ASSETS_DIR, 0755);
+	let dir = preview ? PREVIEW_DIR : ASSETS_DIR;
+	if (!preview) {
+		mkdir('/etc/zarap');
+		chmod('/etc/zarap', 0700);
+	}
+	mkdir(dir, preview ? 0700 : 0755);
+	chmod(dir, preview ? 0700 : 0755);
 
 	// Старые версии оставляли не прошедшие проверку файлы на диске.
 	// Повторно используем кэш только для уже сохранённых источников.
@@ -2124,9 +2236,22 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
 				known[rs.url] = true;
 	let pending = [];
 	for (let asset in assets) {
-		let path = ASSETS_DIR + '/' + asset.file;
-		if (force || !known[asset.url] || !access(path) || !(stat(path)?.size > 0))
-			push(pending, asset);
+		let path = dir + '/' + asset.file;
+		if (!force && known[asset.url] && stat(path)?.size > 0)
+			continue;
+		let cached = PREVIEW_DIR + '/' + asset.file;
+		if (!force && created != null && fresh_preview(cached)) {
+			let tmp = dir + '/.' + asset.file + '.tmp';
+			unlink(tmp);
+			if (system(['/bin/cp', cached, tmp]) != 0 || !rename(tmp, path)) {
+				unlink(tmp);
+				return result_error('Не удалось сохранить файл .dat. Проверьте свободное место на роутере.');
+			}
+			push(created, asset.file);
+			unlink(cached);
+			continue;
+		}
+		push(pending, asset);
 	}
 	if (!length(pending))
 		return { ok: true, downloaded: 0 };
@@ -2200,9 +2325,11 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
 
 	let failed_msg = '';
 	for (let asset in pending) {
-		let tmp = ASSETS_DIR + '/.' + asset.file + '.tmp';
+		let tmp = dir + '/.' + asset.file + '.tmp';
 		unlink(tmp);
-		let cmd = ['/usr/bin/curl', '-fsSL', '--connect-timeout', '15', '--max-time', '90'];
+		let cmd = ['/usr/bin/curl', '-fsSL', '--proto', '=https', '--globoff', '--connect-timeout', '15', '--max-time', '90'];
+		if (preview)
+			push(cmd, '--max-filesize', '33554432');
 		if (proxy_url) {
 			push(cmd, '--proxy');
 			push(cmd, proxy_url);
@@ -2214,13 +2341,13 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
 		let code = system(cmd);
 		if (code != 0 || !(stat(tmp)?.size > 0)) {
 			unlink(tmp);
-			failed_msg = 'Не удалось скачать список ' + asset.file + ' (' + asset.url + ')';
+			failed_msg = code == 63 ? 'Файл .dat превышает лимит 32 МиБ' : 'Не удалось скачать список ' + asset.file + ' (' + asset.url + ')';
 			break;
 		}
 		chmod(tmp, 0644);
-		if (!rename(tmp, ASSETS_DIR + '/' + asset.file)) {
+		if (!rename(tmp, dir + '/' + asset.file)) {
 			unlink(tmp);
-			failed_msg = 'Не удалось сохранить список ' + asset.file + ' в ' + ASSETS_DIR;
+			failed_msg = 'Не удалось сохранить список ' + asset.file + ' в ' + dir;
 			break;
 		}
 		if (created != null)
@@ -2234,6 +2361,52 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
 	if (failed_msg)
 		return result_error(failed_msg, '', 'startup_error');
 	return { ok: true, downloaded: length(pending) };
+}
+
+// Предпросмотр не трогает рабочий каталог Xray. Ограничиваем расход tmpfs
+// и повторно используем файл при применении в течение 15 минут.
+function inspect_ruleset(args) {
+	let validated = validate_rulesets([{ tag: 'rs_1', url: args.url, kind: args.kind }]);
+	if (!validated.ok)
+		return validated;
+	let rs = validated.rulesets[0];
+	let file = asset_filename(rs.url);
+	for (let saved in saved_rulesets())
+		if (saved.url == rs.url && access(ASSETS_DIR + '/' + file))
+			return dat_index(ASSETS_DIR + '/' + file, rs.kind);
+
+	let via = validate_outbounds(args.ruleset_detour && args.ruleset_detour != 'direct' ? args.outbounds : []);
+	if (!via.ok)
+		return via;
+	let tags = {};
+	for (let outbound in via.outbounds)
+		tags[outbound.tag] = true;
+	let route = validate_ruleset_detour(args.ruleset_detour, tags);
+	if (!route.ok)
+		return route;
+
+	let path = PREVIEW_DIR + '/' + file;
+	if (fresh_preview(path))
+		return dat_index(path, rs.kind);
+	let used = 0;
+	for (let name in (lsdir(PREVIEW_DIR) || [])) {
+		let old = PREVIEW_DIR + '/' + name;
+		if (!fresh_preview(old))
+			unlink(old);
+		else
+			used += stat(old)?.size || 0;
+	}
+	if (used > 16 * 1024 * 1024)
+		for (let name in (lsdir(PREVIEW_DIR) || []))
+			unlink(PREVIEW_DIR + '/' + name);
+	let fetched = fetch_assets([{ file: file, url: rs.url }], via.outbounds, route.detour,
+		args.bootstrap_dns, true, null, true);
+	if (!fetched.ok)
+		return fetched;
+	let info = dat_index(path, rs.kind);
+	if (!info.ok)
+		unlink(path);
+	return info;
 }
 
 // До успешного запуска новые файлы принадлежат только текущей попытке.
@@ -2554,6 +2727,9 @@ function apply_candidate(request, enabled, created) {
 			request.ruleset_detour, request.bootstrap_dns, false, created);
 		if (!fetched.ok)
 			return result_error(fetched.error, startup_hint(request.rulesets), fetched.kind);
+		let checked = verify_categories(plan);
+		if (!checked.ok)
+			return checked;
 	}
 
 	let candidate = validate_candidate(request.outbounds, request.rules, request.final,
@@ -2866,7 +3042,8 @@ function status() {
 	let outbounds = saved_outbounds(), rules = policy.rules, final = saved_final();
 	let configured = length(outbounds) > 0;
 	let health = check_runtime(enabled);
-	let failures = recent_failures();
+	let recent_log = capture('/sbin/logread -e xray -l 80').output;
+	let failures = recent_failures(recent_log);
 	let state = 'disabled', message = 'Zarap выключен';
 	let held = !enabled && length(guarded_macs(rules)) > 0;
 	if (!configured) {
@@ -2909,19 +3086,29 @@ function status() {
 		if (rule.target != 'direct' && rule.target != 'block')
 			in_use[rule.target] = true;
 		for (let tag in (rule.rule_sets || []))
-			sets_in_use[tag] = true;
+			sets_in_use[split(tag, ':')[0]] = true;
 	}
 
-	let listed_sets = [];
-	for (let ruleset in policy.rulesets)
+	// Ограничиваем суммарный размер ответа ubus. Остальные каталоги
+	// редактор запросит через inspect_ruleset при открытии списка.
+	let listed_sets = [], budget = 8192;
+	for (let ruleset in policy.rulesets) {
+		let path = ASSETS_DIR + '/' + asset_filename(ruleset.url);
+		let info = access(path) ? dat_index(path, ruleset.kind) : null;
+		let include = info?.ok && length(info.categories) <= budget;
+		if (include)
+			budget -= length(info.categories);
 		push(listed_sets, {
+			size: info?.size,
+			count: length(info?.categories || []),
+			categories: include ? info.categories : null,
 			tag: ruleset.tag,
 			label: ruleset.label,
 			url: ruleset.url,
 			kind: ruleset.kind,
-			category: ruleset.category,
 			in_use: !!sets_in_use[ruleset.tag]
 		});
+	}
 
 	// Скачивание идёт через одно подключение на все списки, а подключение могли
 	// удалить: тогда ни один список не обновится, и сказать об этом должен
@@ -2951,6 +3138,7 @@ function status() {
 		routing: health.routing,
 		outbounds: listed,
 		rulesets: listed_sets,
+		geodata_rollback: index(recent_log, 'failed to reload geodata after downloading assets, rolling back') >= 0,
 		legacy_srs: policy.legacy,
 		ruleset_detour: ruleset_detour,
 		ruleset_detour_missing: ruleset_detour_missing,
@@ -3004,16 +3192,20 @@ function refresh_rulesets() {
 			ASSETS_DIR, 'operation_error');
 
 	let fetched = fetch_assets(plan.assets, outbounds, detour, bootstrap, true);
+	if (fetched.ok)
+		fetched = verify_categories(plan);
 	if (!fetched.ok) {
-		restore_assets(backed.files);
+		if (!restore_assets(backed.files))
+			return result_error(fetched.error + '. Не удалось вернуть прежние файлы', ASSETS_BACKUP_DIR, 'operation_error');
 		if (fetched.kind == 'input_error')
-			return fetched;
+			return input_error(fetched.error + '. Прежние файлы возвращены');
 		return result_error('Списки не обновились: ' + fetched.error + '. Прежние файлы возвращены',
 			startup_hint(rulesets), 'startup_error');
 	}
 
 	if (access(CONFIG) && xray_test(CONFIG) != 0) {
-		restore_assets(backed.files);
+		if (!restore_assets(backed.files))
+			return result_error('Проверка Xray не прошла. Не удалось вернуть прежние файлы', ASSETS_BACKUP_DIR, 'operation_error');
 		return result_error('Скачанные .dat-файлы не прошли проверку xray-core (возможно, отсутствует указанная категория). Прежние файлы возвращены',
 			startup_hint(rulesets), 'compatibility_error');
 	}
@@ -3253,6 +3445,16 @@ const methods = {
 		}
 	},
 	logs: { call: function() { return logs(); } },
+	inspect_ruleset: {
+		args: { url: '', kind: '', outbounds: [], ruleset_detour: '', bootstrap_dns: '' },
+		call: function(request) {
+			let lock = acquire_lock();
+			if (!lock) return result_error('Другая операция Zarap уже выполняется');
+			let result = inspect_ruleset(request.args || {});
+			release_lock(lock);
+			return result;
+		}
+	},
 	refresh_rulesets: {
 		call: function() {
 			let lock = acquire_lock();

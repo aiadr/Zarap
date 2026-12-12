@@ -132,6 +132,39 @@ printf('%J', apply(true, false, [{ target:'out_1', domains:['one.test'] }], []))
 		assert.equal(result.dns.cachesize, '500');
 	});
 
+	test('migrates shared DAT categories without changing order, targets or client guards and is idempotent', t => {
+		const [policy, saved, disk] = run(t, `config zarap main
+config ruleset rs_4
+	option label 'Domains'
+	option kind geosite
+	option url 'https://example.test/site.dat'
+	option category YouTube
+config ruleset rs_5
+	option kind geosite
+	option url 'https://example.test/site.dat'
+	option category openai
+config rule
+	list client '10:20:30:40:50:60'
+	list rule_set rs_5
+	list rule_set rs_4
+	option target block
+config rule
+	list rule_set rs_4
+	option target direct`, 'config dnsmasq dns', `
+let policy = saved_policy();
+apply(false, false, policy.rules, policy.rulesets);
+printf('%J', [policy, saved_policy(), cursor().get_all('zarap', 'rs_4')]);`);
+		assert.deepEqual(policy.rulesets, [
+			{ tag: 'rs_4', label: 'Domains', kind: 'geosite', url: 'https://example.test/site.dat' }
+		]);
+		assert.deepEqual(policy.rules.map(r => [r.target, r.rule_sets]), [
+			['block', ['rs_4:openai', 'rs_4:youtube']], ['direct', ['rs_4:youtube']]
+		]);
+		assert.deepEqual(policy.rules[0].clients, ['10:20:30:40:50:60']);
+		assert.deepEqual(saved, policy);
+		assert.equal('category' in disk, false);
+	});
+
 	test('lists legacy tags in UCI order in the migration warning', t => {
 		const result = run(t, `config zarap main
 config ruleset rs_2
@@ -190,7 +223,7 @@ printf('%J', [policy, original, off, saved_policy()]);`);
 		assert.deepEqual(original[0].rule_sets, ['rs_1', 'rs_2']);
 		assert.deepEqual(policy.legacy, { lists: ['rs_1', 'rs_3'], trimmed: [1, 3, 4], blocked: [], dropped: 1 });
 		assert.deepEqual(saved.rules, [
-			{ ...original[0], rule_sets: ['rs_2'] }, original[1],
+			{ ...original[0], rule_sets: ['rs_2:youtube'] }, { ...original[1], rule_sets: ['rs_2:youtube'] },
 			{ ...original[3], rule_sets: [] }, { ...original[4], rule_sets: [] }, original[5]
 		]);
 		assert.deepEqual(saved.rulesets.map(r => r.tag), ['rs_2']);
