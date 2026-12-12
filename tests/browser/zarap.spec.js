@@ -35,20 +35,39 @@ function applyArgs(call) {
   return Object.fromEntries(APPLY_ARGS.map((name, index) => [name, call.args[index]]));
 }
 
-test('warns which devices lose their last rule when removing sing-box lists', async ({ page }) => {
+test('marks migrated rules and sends the blocked device with its original lease', async ({ page }) => {
   await page.addInitScript(() => {
     window.__statusOverride = {
-      legacy_srs: { lists: ['rs_7'], rules: 2, released: ['00:11:22:33:44:66'] },
+      legacy_srs: { lists: ['rs_7'], trimmed: [1], blocked: [2], dropped: 1 },
+      rules: [
+        { clients: [], domains: ['keep.test'], target: 'out_1' },
+        { clients: ['10:20:30:40:50:60'], target: 'block' }
+      ],
       bootstrap_dns: 'tls://192.0.2.1#resolver.test'
     };
   });
   await openZarap(page);
   const warning = page.locator('#zarap-migration');
   await expect(warning).toContainText('rs_7');
-  await expect(warning).toContainText('00:11:22:33:44:66');
-  await expect(warning).toContainText('kill switch');
+  await expect(warning).toContainText('10:20:30:40:50:60');
+  await expect(warning).toContainText('Kill switch');
+  await expect(warning).toContainText('может пойти напрямую');
+  await expect(warning).toContainText('Исключено правил');
   await expect(warning).toContainText('tls://');
   await expect(page.locator('#zarap-bootstrap-dns')).toHaveValue('tls://192.0.2.1#resolver.test');
+  const rows = page.locator('#zarap-rules-body tr');
+  await expect(rows.nth(0)).toContainText('Удалены ссылки на .srs');
+  await expect(rows.nth(1)).toContainText('Блокировка вместо .srs');
+  await expect(page.locator('tr[data-mac="10:20:30:40:50:60"]')).toContainText('kill switch');
+  await rows.nth(1).getByRole('button', { name: '↑' }).click();
+  await expect(rows.nth(0)).toContainText('Блокировка вместо .srs');
+  await page.locator('#zarap-bootstrap-dns').fill('https://1.1.1.1/dns-query');
+  await page.getByRole('button', { name: 'Сохранить и применить' }).click();
+  const apply = applyArgs(await page.evaluate(() => window.__rpcCalls.find(call => call.method === 'apply')));
+  expect(apply.clients).toEqual([{ mac: '10:20:30:40:50:60', name: 'Планшет', ip: '192.168.1.61' }]);
+  expect(apply.rules[0]).toEqual({
+    clients: ['10:20:30:40:50:60'], domains: [], rule_sets: [], ip_cidr: [], ports: [], network: '', target: 'block'
+  });
 });
 
 test('renders status and enforces private MAC restriction', async ({ page }) => {

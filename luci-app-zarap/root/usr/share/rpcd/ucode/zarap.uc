@@ -1890,21 +1890,31 @@ function saved_policy() {
 		else
 			push(rulesets, rs);
 	}
-	let kept = filter(rules, function(rule) {
-		// Удаление одного условия могло бы распространить правило на весь LAN.
-		for (let tag in rule.rule_sets)
-			if (removed[tag])
-				return false;
-		return true;
-	});
-	let guarded = guarded_macs(kept), released = [];
-	for (let mac in guarded_macs(rules))
-		if (!guarded[mac])
-			push(released, mac);
-	return {
-		rules: kept, rulesets: rulesets,
-		legacy: { lists: keys(removed), rules: length(rules) - length(kept), released: released }
-	};
+	let kept = [], legacy = { lists: keys(removed), trimmed: [], blocked: [], dropped: 0 };
+	for (let rule in rules) {
+		let sets = filter(rule.rule_sets, function(tag) { return !removed[tag]; });
+		if (length(sets) != length(rule.rule_sets)) {
+			rule.rule_sets = sets;
+			// Домены, IP и списки — альтернативные назначения. Порты и
+			// протокол только уточняют их и сами заменить список не могут.
+			if (length(sets) || length(rule.domains) || length(rule.ip_cidr))
+				push(legacy.trimmed, length(kept) + 1);
+			else if (length(rule.clients)) {
+				// Сохраняем место в очереди, MAC, kill switch и DHCP.
+				rule.target = 'block';
+				rule.ports = [];
+				rule.network = '';
+				push(legacy.blocked, length(kept) + 1);
+			}
+			else {
+				// Иначе правило стало бы действовать на весь LAN.
+				legacy.dropped++;
+				continue;
+			}
+		}
+		push(kept, rule);
+	}
+	return { rules: kept, rulesets: rulesets, legacy: legacy };
 }
 
 function lease_addresses() {

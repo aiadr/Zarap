@@ -96,6 +96,7 @@ const state = {
 	enabled: false,
 	outbounds: [],
 	rules: [],
+	migrationLabels: new Map(),
 	rulesets: [],
 	// Списки, которые уже лежат на роутере. Обновление идёт за ними, а не за
 	// тем, что набрано на странице: xray-core использует то, что ему применили.
@@ -148,6 +149,13 @@ function loadState(status) {
 			target: rule.target
 		};
 	});
+	// Привязка к объекту переживает перестановку строк и не попадает в RPC.
+	state.migrationLabels.clear();
+	const legacy = status.legacy_srs || {};
+	for (const number of legacy.trimmed || [])
+		state.migrationLabels.set(state.rules[number - 1], _('Удалены ссылки на .srs'));
+	for (const number of legacy.blocked || [])
+		state.migrationLabels.set(state.rules[number - 1], _('Блокировка вместо .srs'));
 	// apply переписывает секции целиком, поэтому список уезжает обратно вместе
 	// со всем остальным — и потерянный здесь набор был бы удалён с роутера.
 	state.rulesets = (status.rulesets || []).map(function(ruleset) {
@@ -959,6 +967,8 @@ function ruleRow(rule, index, owner) {
 		]),
 		E('td', { 'class': 'td' }, [
 			E('span', { 'data-field': 'destination' }, destinationSummary(rule)),
+			state.migrationLabels.has(rule)
+				? E('div', {}, statusPill(false, '', state.migrationLabels.get(rule))) : '',
 			E('button', {
 				'class': 'btn cbi-button-neutral',
 				'style': 'margin-left:.5em',
@@ -1260,9 +1270,16 @@ function migrationNote(status) {
 	const old = status.legacy_srs;
 	const notes = [];
 	if (old && old.lists.length) {
-		notes.push(E('div', {}, _('При сохранении Zarap удалит списки sing-box (%s) и все правила, которые на них ссылаются (%s). Они уже исключены из формы.').format(old.lists.join(', '), old.rules)));
-		if (old.released.length)
-			notes.push(E('div', {}, _('Без новых правил эти устройства потеряют защиту kill switch и свои резервирования DHCP от Zarap — %s.').format(old.released.join(', '))));
+		notes.push(E('div', {}, _('При сохранении Zarap удалит списки sing-box (%s). Проверьте отмеченные правила.').format(old.lists.join(', '))));
+		if (old.trimmed && old.trimmed.length)
+			notes.push(E('div', {}, _('В смешанных правилах остались другие назначения. Проверьте следующие правила и маршрут по умолчанию. Трафик к адресам, которые были только в .srs, может пойти напрямую.')));
+		if (old.blocked && old.blocked.length) {
+			const macs = new Set();
+			old.blocked.forEach(number => state.rules[number - 1].clients.forEach(mac => macs.add(mac)));
+			notes.push(E('div', {}, _('Вместо правил без оставшихся назначений выбрана блокировка для %s. Kill switch и статические IP сохранятся. Чтобы восстановить доступ, задайте назначение и выберите нужное действие.').format(Array.from(macs).join(', '))));
+		}
+		if (old.dropped)
+			notes.push(E('div', {}, _('Исключено правил без устройств и оставшихся назначений — %s.').format(old.dropped)));
 	}
 	if ([status.bootstrap_dns, status.tunnel_dns].some(value => /^tls:\/\//i.test(value) || /#/.test(value)))
 		notes.push(E('div', {}, _('Xray не поддерживает старые настройки DNS с tls:// или #именем. Перед включением выберите поддерживаемый резолвер, например https://1.1.1.1/dns-query.')));
