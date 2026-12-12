@@ -161,7 +161,7 @@ describe('package_contract', () => {
 		assert.ok(refreshBody.includes('startup_hint(rulesets)'));
 		assert.ok(refreshBody.includes('if (!enabled) {'));
 
-		const applyBody = BACKEND.split('function apply_configuration(')[1].split('\nfunction ')[0];
+		const applyBody = BACKEND.split('function apply_candidate(')[1].split('\nfunction ')[0];
 		const checkPos = applyBody.indexOf('check_runtime(enabled, LISTENER_WAIT)');
 		const cleanupPos = applyBody.indexOf('cleanup_stale_assets(plan.assets)');
 		assert.ok(checkPos > 0 && cleanupPos > checkPos, 'stale .dat cleanup must happen after check_runtime');

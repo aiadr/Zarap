@@ -112,6 +112,16 @@ printf('%J', apply(true, false, [{ target:'out_1', domains:['one.test'] }], []))
 		assert.equal(result.dns.cachesize, '500');
 	});
 
+	test('lists legacy tags in UCI order in the migration warning', t => {
+		const result = run(t, `config zarap main
+config ruleset rs_2
+	option url 'https://example.test/two.srs'
+config ruleset rs_10
+	option url 'https://example.test/ten.srs'`, 'config dnsmasq dns',
+			"printf('%J', saved_policy().legacy.lists);");
+		assert.deepEqual(result, ['rs_2', 'rs_10']);
+	});
+
 	test('keeps remaining destinations and order, drops empty LAN rules, and leaves disk intact until apply', t => {
 		const result = run(t, `config zarap main
 config ruleset rs_1

@@ -35,10 +35,18 @@ function applyArgs(call) {
   return Object.fromEntries(APPLY_ARGS.map((name, index) => [name, call.args[index]]));
 }
 
+test('opens the form with incomplete migration metadata', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__statusOverride = { legacy_srs: {} };
+  });
+  await openZarap(page);
+  await expect(page.locator('#zarap-migration')).toHaveCount(0);
+});
+
 test('marks migrated rules and sends the blocked device with its original lease', async ({ page }) => {
   await page.addInitScript(() => {
     window.__statusOverride = {
-      legacy_srs: { lists: ['rs_7'], trimmed: [1], blocked: [2], dropped: 1 },
+      legacy_srs: { lists: ['rs_7'], trimmed: [1], blocked: [2, 99], dropped: 1 },
       rules: [
         { clients: [], domains: ['keep.test'], target: 'out_1' },
         { clients: ['10:20:30:40:50:60'], target: 'block' }
@@ -429,6 +437,20 @@ test('refuses a domain that is not one, in the words the router would use', asyn
   // Ничего не сохранилось: окно осталось открытым, правило нетронуто.
   const calls = await page.evaluate(() => window.__rpcCalls);
   expect(calls.some(call => call.method === 'apply')).toBe(false);
+});
+
+test('rejects sing-box lists on add and ignores extensions inside the query', async ({ page }) => {
+  await openZarap(page);
+  const url = page.locator('#zarap-ruleset-url');
+  await page.locator('#zarap-ruleset-category').fill('youtube');
+  await url.fill('https://example.org/old.SRS?rev=1');
+  await page.locator('#zarap-add-ruleset').click();
+  await expect(page.locator('#notifications .error')).toContainText('Выберите файл .dat');
+  await expect(url).toBeFocused();
+  await expect(page.locator('tr[data-ruleset="rs_2"]')).toHaveCount(0);
+  await url.fill('https://example.org/new.dat?from=old.srs');
+  await page.locator('#zarap-add-ruleset').click();
+  await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('geosite:youtube');
 });
 
 test('adds a rule set and points a rule at it', async ({ page }) => {

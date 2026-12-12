@@ -2132,7 +2132,12 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
 		if (!target_out)
 			return result_error('Не найдено подключение для загрузки списков: ' + detour, '', 'input_error');
 
-		let parsed_bootstrap = parse_bootstrap(bootstrap);
+		let parsed_bootstrap;
+		if (is_domain(target_out.server)) {
+			parsed_bootstrap = parse_bootstrap(bootstrap);
+			if (!parsed_bootstrap.ok)
+				return parsed_bootstrap;
+		}
 		let helper_outbounds = [outbound_json(target_out)];
 		let helper_config = {
 			log: { loglevel: 'error' },
@@ -2145,7 +2150,7 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
 			}],
 			outbounds: helper_outbounds
 		};
-		if (is_domain(target_out.server)) {
+		if (parsed_bootstrap) {
 			helper_config.dns = {
 				queryStrategy: 'UseIPv4',
 				servers: [xray_dns_server(parsed_bootstrap, true, BOOTSTRAP_TAG, [], false)]
@@ -2222,7 +2227,7 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
 	return { ok: true, downloaded: length(pending) };
 }
 
-// До проверки Xray новые файлы принадлежат только текущей попытке.
+// До успешного запуска новые файлы принадлежат только текущей попытке.
 // Не трогаем уже существовавшие файлы других категорий и рабочего конфига.
 function discard_downloads(created) {
 	for (let file in created)
@@ -2533,35 +2538,21 @@ function startup_hint(rulesets) {
 		'загрузки списков. Причина отказа есть в журнале.';
 }
 
-function apply_configuration(args) {
-	let enabled = !!args?.enabled;
-	let request = validate_request(args, enabled);
-	if (!request.ok)
-		return request;
-
-	let conflict = resource_conflict();
-	if (!conflict.ok)
-		return conflict;
-
+function apply_candidate(request, enabled, created) {
 	let plan = ruleset_plan(request.rules, request.rulesets);
-	let created = [];
 	if (enabled && length(plan.assets)) {
 		let fetched = fetch_assets(plan.assets, request.outbounds,
 			request.ruleset_detour, request.bootstrap_dns, false, created);
-		if (!fetched.ok) {
-			discard_downloads(created);
+		if (!fetched.ok)
 			return result_error(fetched.error, startup_hint(request.rulesets), fetched.kind);
-		}
 	}
 
 	let candidate = validate_candidate(request.outbounds, request.rules, request.final,
 		request.clients, enabled, request.rulesets, request.ruleset_detour,
 		request.ruleset_interval, request.legacy_dns ? BOOTSTRAP_DEFAULT : request.bootstrap_dns,
 		enabled && request.resolve_all, request.legacy_dns ? TUNNEL_DEFAULT : request.tunnel_dns, !enabled);
-	if (!candidate.ok) {
-		discard_downloads(created);
+	if (!candidate.ok)
 		return candidate;
-	}
 	let uci_candidate = prepare_uci_candidate(request.outbounds, request.rules,
 		request.final, enabled, request.clients, request.rulesets,
 		request.ruleset_detour, request.ruleset_interval, request.bootstrap_dns,
@@ -2657,6 +2648,23 @@ function apply_configuration(args) {
 	clear_assets_backup();
 
 	return { ok: true, enabled: enabled, clients: request.clients, health: health };
+}
+
+function apply_configuration(args) {
+	let enabled = !!args?.enabled;
+	let request = validate_request(args, enabled);
+	if (!request.ok)
+		return request;
+
+	let conflict = resource_conflict();
+	if (!conflict.ok)
+		return conflict;
+
+	let created = [];
+	let result = apply_candidate(request, enabled, created);
+	if (!result.ok)
+		discard_downloads(created);
+	return result;
 }
 
 function ipv4_number(ip) {
@@ -2989,6 +2997,8 @@ function refresh_rulesets() {
 	let fetched = fetch_assets(plan.assets, outbounds, detour, bootstrap, true);
 	if (!fetched.ok) {
 		restore_assets(backed.files);
+		if (fetched.kind == 'input_error')
+			return fetched;
 		return result_error('Списки не обновились: ' + fetched.error + '. Прежние файлы возвращены',
 			startup_hint(rulesets), 'startup_error');
 	}
