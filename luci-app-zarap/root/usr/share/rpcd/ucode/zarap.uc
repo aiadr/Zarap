@@ -430,6 +430,8 @@ function validate_rulesets(input) {
 		// отклоняется на сборке конфигурации).
 		if (!match(url, /^https:\/\/[!-~]+$/))
 			return input_error('Адрес набора ' + tag + ' должен начинаться с https://');
+		if (match(lc(url), /^[^?#]*\.srs([?#]|$)/))
+			return input_error('Xray не поддерживает списки sing-box (.srs). Выберите файл .dat');
 
 		let kind = lc(trim('' + (entry?.kind || 'geosite')));
 		if (kind != 'geosite' && kind != 'geoip')
@@ -706,10 +708,10 @@ function outbound_json(outbound) {
 		security: 'reality',
 		realitySettings: reality
 	};
-	// Если адрес сервера задан доменом, его обязан резолвить встроенный DNS
-	// xray (а не /etc/resolv.conf, который при resolve_all указывает на сам xray).
+	// UseIPv4 при ошибке bootstrap повторяет запрос через системный DNS.
+	// ForceIPv4 оставляет выбор резолвера за dns.servers даже при NXDOMAIN.
 	if (is_domain(outbound.server))
-		stream.sockopt = { domainStrategy: 'UseIPv4' };
+		stream.sockopt = { domainStrategy: 'ForceIPv4' };
 
 	return {
 		tag: outbound.tag,
@@ -1412,12 +1414,18 @@ const DNS_TAKEOVER = ['server', 'noresolv', 'cachesize'];
 // отдавал бы старые ответы поверх свежих, и подкоп из чужого кэша возвращался
 // бы уже после того, как его перестали спрашивать.
 function dnsmasq_take_over(uci, section, extra_servers) {
-	for (let key in DNS_TAKEOVER)
-		if (uci.get('zarap', 'main', 'saved_dns_' + key) == null) {
+	// libuci удаляет опцию при записи ''. Один флаг отмечает весь снимок,
+	// отсутствие отдельного saved_dns_* означает, что ключа изначально не было.
+	if (uci.get('zarap', 'main', 'dns_taken') != '1') {
+		for (let key in DNS_TAKEOVER) {
 			let previous = uci.get('dhcp', section, key);
-			uci.set('zarap', 'main', 'saved_dns_' + key,
-				previous == null ? '' : previous);
+			if (previous == null)
+				uci.delete('zarap', 'main', 'saved_dns_' + key);
+			else
+				uci.set('zarap', 'main', 'saved_dns_' + key, previous);
 		}
+		uci.set('zarap', 'main', 'dns_taken', '1');
+	}
 
 	let servers = [DNS_FORWARD];
 	for (let entry in (extra_servers || []))
@@ -1431,16 +1439,18 @@ function dnsmasq_take_over(uci, section, extra_servers) {
 // пакета: домашний DNS обязан работать так же, как до нас, а не так, как нам
 // было удобно.
 function dnsmasq_hand_back(uci, section) {
+	let taken = uci.get('zarap', 'main', 'dns_taken') == '1';
 	for (let key in DNS_TAKEOVER) {
 		let saved = uci.get('zarap', 'main', 'saved_dns_' + key);
-		if (saved == null)
+		if (!taken && saved == null)
 			continue;
-		if (saved == '' || (type(saved) == 'array' && !length(saved)))
+		if (saved == null || saved == '' || (type(saved) == 'array' && !length(saved)))
 			uci.delete('dhcp', section, key);
 		else
 			uci.set('dhcp', section, key, saved);
 		uci.delete('zarap', 'main', 'saved_dns_' + key);
 	}
+	uci.delete('zarap', 'main', 'dns_taken');
 }
 
 function dns_forward_entries(rules, single_port) {
@@ -1483,6 +1493,16 @@ function configure_dnsmasq(uci, rules, enabled, resolve_all, previous_rules) {
 
 	let domain_tags = dns_domain_tags(rules);
 	let forwarded = enabled ? dns_forward_entries(rules, false) : [];
+
+	// На обновлении с версии без флага проверяем прежний режим и адрес
+	// пересылки до записи новых enabled/resolve_all в кандидата.
+	let servers = uci.get('dhcp', section, 'server');
+	if (uci.get('zarap', 'main', 'enabled') == '1' &&
+	    uci.get('zarap', 'main', 'resolve_all') == '1' &&
+	    (type(servers) == 'array' ? servers[0] : servers) == DNS_FORWARD &&
+	    uci.get('dhcp', section, 'noresolv') == '1' &&
+	    uci.get('dhcp', section, 'cachesize') == '0')
+		uci.set('zarap', 'main', 'dns_taken', '1');
 
 	let tracked = uci.get('zarap', 'main', 'managed_dns_tracked') == '1';
 	let prev_raw = uci.get('zarap', 'main', 'managed_dns_servers');
@@ -1560,12 +1580,10 @@ function configure_uci(uci, outbounds, rules, final, enabled, clients, rulesets,
 	uci.load('zarap');
 	let previous_rules = uci_dns_rules(uci);
 	uci.set('zarap', 'main', 'zarap');
-	uci.set('zarap', 'main', 'enabled', enabled ? '1' : '0');
 	uci.set('zarap', 'main', 'final', final);
 	uci.set('zarap', 'main', 'ruleset_detour', ruleset_detour || 'direct');
 	uci.set('zarap', 'main', 'ruleset_interval', ruleset_interval || 'off');
 	uci.set('zarap', 'main', 'bootstrap_dns', bootstrap || BOOTSTRAP_DEFAULT);
-	uci.set('zarap', 'main', 'resolve_all', resolve_all ? '1' : '0');
 	uci.set('zarap', 'main', 'tunnel_dns', tunnel_dns || TUNNEL_DEFAULT);
 	// Leftovers from the single-connection schema and from the three options
 	// that only ever looked like settings.
@@ -1651,15 +1669,26 @@ function configure_uci(uci, outbounds, rules, final, enabled, clients, rulesets,
 	// This holds whether or not Zarap is enabled, to match the blanket IPv6
 	// reject in the kill switch chain — restoring advertisement while that rule
 	// stands would hand out addresses that cannot work.
-	for (let key in ['ra', 'dhcpv6', 'ndp']) {
-		let previous = uci.get('dhcp', 'lan', key);
-		// Recorded once, on the first apply, so removing the package can put
-		// back what the router had rather than a guess at the default.
-		if (uci.get('zarap', 'main', 'saved_' + key) == null)
-			uci.set('zarap', 'main', 'saved_' + key, previous == null ? '' : previous);
-		uci.set('dhcp', 'lan', key, 'disabled');
+	if (uci.get('dhcp', 'lan') != null) {
+		// libuci удаляет пустые строки. Отсутствие ключа тоже часть снимка.
+		// В старых версиях о снимке говорит любой сохранённый параметр.
+		let taken = uci.get('zarap', 'main', 'ipv6_taken') == '1' ||
+			uci.get('zarap', 'main', 'saved_ra') != null ||
+			uci.get('zarap', 'main', 'saved_dhcpv6') != null ||
+			uci.get('zarap', 'main', 'saved_ndp') != null;
+		for (let key in ['ra', 'dhcpv6', 'ndp']) {
+			if (!taken) {
+				let previous = uci.get('dhcp', 'lan', key);
+				if (previous != null)
+					uci.set('zarap', 'main', 'saved_' + key, previous);
+			}
+			uci.set('dhcp', 'lan', key, 'disabled');
+		}
+		uci.set('zarap', 'main', 'ipv6_taken', '1');
 	}
 	configure_dnsmasq(uci, rules, enabled, resolve_all, previous_rules);
+	uci.set('zarap', 'main', 'enabled', enabled ? '1' : '0');
+	uci.set('zarap', 'main', 'resolve_all', resolve_all ? '1' : '0');
 
 	uci.load('xray');
 	uci.set('xray', 'enabled', 'xray');
@@ -1786,6 +1815,10 @@ function saved_rulesets() {
 			tag: tag,
 			label: section.label || '',
 			url: section.url || '',
+			// Старый формат мог использовать URL без расширения.
+			legacy: (!section.kind && !section.category &&
+				!match(lc(section.url || ''), /^[^?#]*\.dat([?#]|$)/)) ||
+				!!match(lc(section.url || ''), /^[^?#]*\.srs([?#]|$)/),
 			kind: kind,
 			category: lc(trim('' + (section.category || '')))
 		});
@@ -1854,6 +1887,43 @@ function guarded_macs(rules) {
 		for (let mac in rule.clients)
 			macs[mac] = true;
 	return macs;
+}
+
+// Это проект следующего применения. До успешного apply исходные секции
+// нужны для отката, синхронизации kill switch и очистки прежних DNS-записей.
+function saved_policy() {
+	let rules = saved_rules(), rulesets = [], removed = {};
+	for (let rs in saved_rulesets()) {
+		if (rs.legacy)
+			removed[rs.tag] = true;
+		else
+			push(rulesets, rs);
+	}
+	let kept = [], legacy = { lists: keys(removed), trimmed: [], blocked: [], dropped: 0 };
+	for (let rule in rules) {
+		let sets = filter(rule.rule_sets, function(tag) { return !removed[tag]; });
+		if (length(sets) != length(rule.rule_sets)) {
+			rule.rule_sets = sets;
+			// Домены, IP и списки — альтернативные назначения. Порты и
+			// протокол только уточняют их и сами заменить список не могут.
+			if (length(sets) || length(rule.domains) || length(rule.ip_cidr))
+				push(legacy.trimmed, length(kept) + 1);
+			else if (length(rule.clients)) {
+				// Сохраняем место в очереди, MAC, kill switch и DHCP.
+				rule.target = 'block';
+				rule.ports = [];
+				rule.network = '';
+				push(legacy.blocked, length(kept) + 1);
+			}
+			else {
+				// Иначе правило стало бы действовать на весь LAN.
+				legacy.dropped++;
+				continue;
+			}
+		}
+		push(kept, rule);
+	}
+	return { rules: kept, rulesets: rulesets, legacy: legacy };
 }
 
 function lease_addresses() {
@@ -2036,7 +2106,7 @@ function cleanup_stale_assets(assets) {
 // Первичное скачивание и принудительное обновление .dat-файлов.
 // При detour == 'direct' качает curl напрямую; при detour == 'out_N' поднимает
 // короткоживущий xray с SOCKS5 на 127.0.0.1:17893 и качает через него.
-function fetch_assets(assets, outbounds, detour, bootstrap, force) {
+function fetch_assets(assets, outbounds, detour, bootstrap, force, created) {
 	if (!length(assets || []))
 		return { ok: true, downloaded: 0 };
 
@@ -2045,10 +2115,17 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force) {
 	mkdir(ASSETS_DIR);
 	chmod(ASSETS_DIR, 0755);
 
+	// Старые версии оставляли не прошедшие проверку файлы на диске.
+	// Повторно используем кэш только для уже сохранённых источников.
+	let known = {};
+	if (!force)
+		for (let rs in saved_rulesets())
+			if (!rs.legacy)
+				known[rs.url] = true;
 	let pending = [];
 	for (let asset in assets) {
 		let path = ASSETS_DIR + '/' + asset.file;
-		if (force || !access(path) || !(stat(path)?.size > 0))
+		if (force || !known[asset.url] || !access(path) || !(stat(path)?.size > 0))
 			push(pending, asset);
 	}
 	if (!length(pending))
@@ -2064,7 +2141,12 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force) {
 		if (!target_out)
 			return result_error('Не найдено подключение для загрузки списков: ' + detour, '', 'input_error');
 
-		let parsed_bootstrap = parse_bootstrap(bootstrap);
+		let parsed_bootstrap;
+		if (is_domain(target_out.server)) {
+			parsed_bootstrap = parse_bootstrap(bootstrap);
+			if (!parsed_bootstrap.ok)
+				return parsed_bootstrap;
+		}
 		let helper_outbounds = [outbound_json(target_out)];
 		let helper_config = {
 			log: { loglevel: 'error' },
@@ -2077,7 +2159,7 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force) {
 			}],
 			outbounds: helper_outbounds
 		};
-		if (is_domain(target_out.server)) {
+		if (parsed_bootstrap) {
 			helper_config.dns = {
 				queryStrategy: 'UseIPv4',
 				servers: [xray_dns_server(parsed_bootstrap, true, BOOTSTRAP_TAG, [], false)]
@@ -2141,6 +2223,8 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force) {
 			failed_msg = 'Не удалось сохранить список ' + asset.file + ' в ' + ASSETS_DIR;
 			break;
 		}
+		if (created != null)
+			push(created, asset.file);
 	}
 
 	if (helper_pid) {
@@ -2150,6 +2234,13 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force) {
 	if (failed_msg)
 		return result_error(failed_msg, '', 'startup_error');
 	return { ok: true, downloaded: length(pending) };
+}
+
+// До успешного запуска новые файлы принадлежат только текущей попытке.
+// Не трогаем уже существовавшие файлы других категорий и рабочего конфига.
+function discard_downloads(created) {
+	for (let file in created)
+		unlink(ASSETS_DIR + '/' + file);
 }
 
 function validate_candidate(outbounds, rules, final, clients, proxying, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, dry_run) {
@@ -2378,20 +2469,26 @@ function validate_request(args, enabled) {
 	// Разбирается здесь, а не в генераторе: неверный адрес должен назваться
 	// ошибкой ввода на странице, а не уехать в конфиг и упасть запуском.
 	let bootstrap_result = parse_bootstrap(args?.bootstrap_dns);
+	// Разрешаем выключить старую установку с DoT, сохранив её выбор в UCI.
+	// Включение всегда требует валидных настроек, без скрытой смены DNS.
+	if (!enabled && !bootstrap_result.ok && args?.bootstrap_dns == saved_bootstrap())
+		bootstrap_result = { ok: true, value: args.bootstrap_dns, legacy: true };
 	if (!bootstrap_result.ok)
 		return bootstrap_result;
 	let tunnel_result = parse_tunnel_dns(args?.tunnel_dns);
+	if (!enabled && !tunnel_result.ok && args?.tunnel_dns == saved_tunnel_dns())
+		tunnel_result = { ok: true, value: args.tunnel_dns, legacy: true };
 	if (!tunnel_result.ok)
 		return tunnel_result;
 	let resolve_all = !!args?.resolve_all;
 	// `local` читает /etc/resolv.conf, а он указывает на dnsmasq, который в этом
 	// режиме шлёт всё нам же. Петля, и притом на весь домашний DNS сразу —
 	// поэтому она не предупреждение, а отказ ввода.
-	if (resolve_all && bootstrap_result.value == 'local')
+	if (enabled && resolve_all && bootstrap_result.value == 'local')
 		return input_error('Резолвер для всей сети не может быть local: dnsmasq отправляет запросы Zarap, ' +
 			'а local спрашивает dnsmasq — получается петля. Укажите адрес резолвера, например https://1.1.1.1/dns-query');
 	// Спрашивать имена через подключение можно, только если оно есть.
-	if (resolve_all && !length(outbounds))
+	if (enabled && resolve_all && !length(outbounds))
 		return input_error('Резолв через подключение включён, но подключений нет');
 	let declared = {};
 	for (let ruleset in ruleset_result.rulesets)
@@ -2431,6 +2528,7 @@ function validate_request(args, enabled) {
 	return { ok: true, outbounds: outbounds, rules: rules, final: final,
 		clients: client_result.clients, rulesets: ruleset_result.rulesets,
 		ruleset_detour: detour_result.detour, ruleset_interval: interval_result.interval,
+		legacy_dns: !!(bootstrap_result.legacy || tunnel_result.legacy),
 		bootstrap_dns: bootstrap_result.value,
 		resolve_all: resolve_all, tunnel_dns: tunnel_result.value };
 }
@@ -2449,28 +2547,19 @@ function startup_hint(rulesets) {
 		'загрузки списков. Причина отказа есть в журнале.';
 }
 
-function apply_configuration(args) {
-	let enabled = !!args?.enabled;
-	let request = validate_request(args, enabled);
-	if (!request.ok)
-		return request;
-
-	let conflict = resource_conflict();
-	if (!conflict.ok)
-		return conflict;
-
+function apply_candidate(request, enabled, created) {
 	let plan = ruleset_plan(request.rules, request.rulesets);
 	if (enabled && length(plan.assets)) {
 		let fetched = fetch_assets(plan.assets, request.outbounds,
-			request.ruleset_detour, request.bootstrap_dns, false);
+			request.ruleset_detour, request.bootstrap_dns, false, created);
 		if (!fetched.ok)
 			return result_error(fetched.error, startup_hint(request.rulesets), fetched.kind);
 	}
 
 	let candidate = validate_candidate(request.outbounds, request.rules, request.final,
 		request.clients, enabled, request.rulesets, request.ruleset_detour,
-		request.ruleset_interval, request.bootstrap_dns, request.resolve_all,
-		request.tunnel_dns, !enabled);
+		request.ruleset_interval, request.legacy_dns ? BOOTSTRAP_DEFAULT : request.bootstrap_dns,
+		enabled && request.resolve_all, request.legacy_dns ? TUNNEL_DEFAULT : request.tunnel_dns, !enabled);
 	if (!candidate.ok)
 		return candidate;
 	let uci_candidate = prepare_uci_candidate(request.outbounds, request.rules,
@@ -2568,6 +2657,23 @@ function apply_configuration(args) {
 	clear_assets_backup();
 
 	return { ok: true, enabled: enabled, clients: request.clients, health: health };
+}
+
+function apply_configuration(args) {
+	let enabled = !!args?.enabled;
+	let request = validate_request(args, enabled);
+	if (!request.ok)
+		return request;
+
+	let conflict = resource_conflict();
+	if (!conflict.ok)
+		return conflict;
+
+	let created = [];
+	let result = apply_candidate(request, enabled, created);
+	if (!result.ok)
+		discard_downloads(created);
+	return result;
 }
 
 function ipv4_number(ip) {
@@ -2756,7 +2862,8 @@ function status() {
 	let uci = cursor();
 	uci.load('zarap');
 	let enabled = uci.get('zarap', 'main', 'enabled') == '1';
-	let outbounds = saved_outbounds(), rules = saved_rules(), final = saved_final();
+	let policy = saved_policy();
+	let outbounds = saved_outbounds(), rules = policy.rules, final = saved_final();
 	let configured = length(outbounds) > 0;
 	let health = check_runtime(enabled);
 	let failures = recent_failures();
@@ -2806,7 +2913,7 @@ function status() {
 	}
 
 	let listed_sets = [];
-	for (let ruleset in saved_rulesets())
+	for (let ruleset in policy.rulesets)
 		push(listed_sets, {
 			tag: ruleset.tag,
 			label: ruleset.label,
@@ -2844,6 +2951,7 @@ function status() {
 		routing: health.routing,
 		outbounds: listed,
 		rulesets: listed_sets,
+		legacy_srs: policy.legacy,
 		ruleset_detour: ruleset_detour,
 		ruleset_detour_missing: ruleset_detour_missing,
 		ruleset_interval: saved_ruleset_interval(),
@@ -2871,12 +2979,14 @@ function status() {
 // блок geodata с горячей перезагрузкой; кнопка принудительно перекачивает
 // используемые файлы с резервным копированием и откатом при ошибке.
 function refresh_rulesets() {
-	let rulesets = saved_rulesets();
+	let policy = saved_policy();
+	if (length(policy.legacy.lists))
+		return input_error('Сначала примените конфигурацию без старых списков .srs');
+	let rulesets = policy.rulesets;
 	if (!length(rulesets))
 		return input_error('На роутере нет ни одного списка: обновлять нечего');
 
-	let rules = saved_rules();
-	let plan = ruleset_plan(rules, rulesets);
+	let plan = ruleset_plan(policy.rules, rulesets);
 	if (!length(plan.assets))
 		return input_error('Ни один набор правил не используется в правилах: обновлять нечего');
 
@@ -2896,6 +3006,8 @@ function refresh_rulesets() {
 	let fetched = fetch_assets(plan.assets, outbounds, detour, bootstrap, true);
 	if (!fetched.ok) {
 		restore_assets(backed.files);
+		if (fetched.kind == 'input_error')
+			return fetched;
 		return result_error('Списки не обновились: ' + fetched.error + '. Прежние файлы возвращены',
 			startup_hint(rulesets), 'startup_error');
 	}

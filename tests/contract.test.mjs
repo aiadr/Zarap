@@ -120,7 +120,8 @@ describe('package_contract', () => {
 		assert.ok(BACKEND.includes('function dnsmasq_take_over('));
 		assert.ok(BACKEND.includes('function dnsmasq_hand_back('));
 		const takeOver = BACKEND.split('function dnsmasq_take_over(')[1].split('\n}')[0];
-		assert.ok(takeOver.includes("saved_dns_' + key) == null"));
+		assert.ok(takeOver.includes("'dns_taken'"));
+		assert.ok(MAKEFILE.includes('zarap.main.dns_taken'));
 		const configure = BACKEND.split('function configure_dnsmasq(')[1].split('\n}')[0];
 		assert.ok(configure.includes('if (enabled && resolve_all)'));
 		assert.ok(configure.includes('dnsmasq_hand_back(uci, section)'));
@@ -160,7 +161,7 @@ describe('package_contract', () => {
 		assert.ok(refreshBody.includes('startup_hint(rulesets)'));
 		assert.ok(refreshBody.includes('if (!enabled) {'));
 
-		const applyBody = BACKEND.split('function apply_configuration(')[1].split('\nfunction ')[0];
+		const applyBody = BACKEND.split('function apply_candidate(')[1].split('\nfunction ')[0];
 		const checkPos = applyBody.indexOf('check_runtime(enabled, LISTENER_WAIT)');
 		const cleanupPos = applyBody.indexOf('cleanup_stale_assets(plan.assets)');
 		assert.ok(checkPos > 0 && cleanupPos > checkPos, 'stale .dat cleanup must happen after check_runtime');

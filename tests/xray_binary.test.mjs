@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import dgram from 'node:dgram';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -199,6 +200,58 @@ describe('xray_binary_validation', {
 	test('minimal VLESS Reality TCP config passes xray run -test at CONFIG_TMP path', () => {
 		const config = generate([OUT_1], [{ clients: ['00:11:22:33:44:55'], target: 'out_1' }], 'direct');
 		checkWithXray(config);
+	});
+
+	test('a negative bootstrap answer never falls back to the system resolver', { timeout: 10000 }, async t => {
+		// localhost resolves through the OS even when our test resolver returns NXDOMAIN.
+		const queries = [];
+		const dns = dgram.createSocket('udp4');
+		dns.on('message', (msg, peer) => {
+			queries.push(parseDnsQuestion(msg).name);
+			msg.writeUInt16BE(0x8183, 2);
+			dns.send(msg, peer.port, peer.address);
+		});
+		dns.bind(0, '127.0.0.1');
+		await once(dns, 'listening');
+		t.after(() => dns.close());
+		let connections = 0;
+		const target = net.createServer(socket => { connections++; socket.destroy(); });
+		target.listen(0, '127.0.0.1');
+		await once(target, 'listening');
+		t.after(() => target.close());
+		const config = generate([{ ...OUT_1, server: 'localhost', server_port: target.address().port }],
+			[], 'out_1', { bootstrap: `udp://127.0.0.1:${dns.address().port}` });
+		const probe = net.createServer();
+		probe.listen(0, '127.0.0.1');
+		await once(probe, 'listening');
+		const port = probe.address().port;
+		await new Promise(resolve => probe.close(resolve));
+		config.inbounds = [{
+			tag: 'zarap-tproxy', listen: '127.0.0.1', port, protocol: 'dokodemo-door',
+			settings: { address: '192.0.2.1', port: 2345, network: 'tcp' }
+		}];
+		const dir = mkdtempSync(join(tmpdir(), 'zarap-bootstrap-'));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const path = join(dir, configTmpName);
+		writeFileSync(path, JSON.stringify(config));
+		const proc = spawn(xray, ['run', '-c', path]);
+		t.after(() => { proc.kill(); });
+		await new Promise((resolve, reject) => {
+			const read = chunk => { if (chunk.toString().includes('started')) resolve(); };
+			proc.stdout.on('data', read);
+			proc.stderr.on('data', read);
+			proc.once('exit', code => reject(new Error('xray exited: ' + code)));
+		});
+		const client = net.connect(port, '127.0.0.1');
+		t.after(() => client.destroy());
+		client.write('test');
+		client.resume();
+		// Xray can reset the inbound socket after exhausting DNS retries.
+		await once(client, 'close').catch(error => {
+			if (error.code !== 'ECONNRESET') throw error;
+		});
+		assert.ok(queries.includes('localhost'));
+		assert.equal(connections, 0);
 	});
 
 	test('multi-outbound domain routing with resolve_all=false (per-outbound dns-out) passes xray run -test', () => {
