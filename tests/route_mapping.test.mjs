@@ -115,7 +115,7 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 		assert.equal(outbound.streamSettings.realitySettings.serverName, 'cdn.example.test');
 		assert.equal(outbound.streamSettings.realitySettings.shortId, 'a1b2');
 		assert.equal(outbound.streamSettings.realitySettings.fingerprint, 'chrome');
-		assert.deepEqual(outbound.streamSettings.sockopt, { domainStrategy: 'UseIPv4' });
+		assert.deepEqual(outbound.streamSettings.sockopt, { domainStrategy: 'ForceIPv4' });
 
 		const ipOutbound = generate([OUT_ADDR], [], 'direct').outbounds[0];
 		assert.equal('sockopt' in ipOutbound.streamSettings, false);

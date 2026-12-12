@@ -120,7 +120,8 @@ describe('package_contract', () => {
 		assert.ok(BACKEND.includes('function dnsmasq_take_over('));
 		assert.ok(BACKEND.includes('function dnsmasq_hand_back('));
 		const takeOver = BACKEND.split('function dnsmasq_take_over(')[1].split('\n}')[0];
-		assert.ok(takeOver.includes("saved_dns_' + key) == null"));
+		assert.ok(takeOver.includes("'dns_taken'"));
+		assert.ok(MAKEFILE.includes('zarap.main.dns_taken'));
 		const configure = BACKEND.split('function configure_dnsmasq(')[1].split('\n}')[0];
 		assert.ok(configure.includes('if (enabled && resolve_all)'));
 		assert.ok(configure.includes('dnsmasq_hand_back(uci, section)'));

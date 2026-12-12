@@ -35,6 +35,22 @@ function applyArgs(call) {
   return Object.fromEntries(APPLY_ARGS.map((name, index) => [name, call.args[index]]));
 }
 
+test('warns which devices lose their last rule when removing sing-box lists', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__statusOverride = {
+      legacy_srs: { lists: ['rs_7'], rules: 2, released: ['00:11:22:33:44:66'] },
+      bootstrap_dns: 'tls://192.0.2.1#resolver.test'
+    };
+  });
+  await openZarap(page);
+  const warning = page.locator('#zarap-migration');
+  await expect(warning).toContainText('rs_7');
+  await expect(warning).toContainText('00:11:22:33:44:66');
+  await expect(warning).toContainText('kill switch');
+  await expect(warning).toContainText('tls://');
+  await expect(page.locator('#zarap-bootstrap-dns')).toHaveValue('tls://192.0.2.1#resolver.test');
+});
+
 test('renders status and enforces private MAC restriction', async ({ page }) => {
   await openZarap(page);
 

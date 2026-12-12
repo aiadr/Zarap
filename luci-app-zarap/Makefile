@@ -36,18 +36,28 @@ for key in ra dhcpv6 ndp; do
 done
 section="$$(uci -q show dhcp | sed -n 's/^dhcp\.\([^.=]*\)=dnsmasq$$/\1/p' | head -n 1)"
 if [ -n "$$section" ]; then
-	# Режим «резолвить имена через подключение» забирал у dnsmasq server,
-	# noresolv и cachesize целиком. Прежние значения лежат в zarap.main и
-	# возвращаются как есть; пустое означает, что ключа не было вовсе.
+	# При полном перехвате отсутствие saved_dns_* тоже часть снимка.
+	taken="$$(uci -q get zarap.main.dns_taken)"
+	if [ "$$(uci -q get zarap.main.enabled)" = 1 ] &&
+	   [ "$$(uci -q get zarap.main.resolve_all)" = 1 ] &&
+	   [ "$$(uci -q get "dhcp.$$section.noresolv")" = 1 ] &&
+	   [ "$$(uci -q get "dhcp.$$section.cachesize")" = 0 ]; then
+		case "$$(uci -q get "dhcp.$$section.server") " in
+			"127.0.0.1#5353 "*) taken=1 ;;
+		esac
+	fi
 	for key in server noresolv cachesize; do
-		if saved="$$(uci -q get "zarap.main.saved_dns_$$key")"; then
-			uci -q delete "dhcp.$$section.$$key"
-			# server — список, и `uci set` со пробелами схлопнул бы его в одну
-			# строку; поэтому запись по одной. Пустое сохранённое значение
-			# означает, что ключа не было вовсе, и удаления достаточно.
+		if ! saved="$$(uci -q get "zarap.main.saved_dns_$$key")"; then
+			[ "$$taken" = 1 ] || continue
+			saved=""
+		fi
+		uci -q delete "dhcp.$$section.$$key"
+		if [ "$$key" = server ]; then
 			for value in $$saved; do
 				uci -q add_list "dhcp.$$section.$$key=$$value"
 			done
+		elif [ -n "$$saved" ]; then
+			uci -q set "dhcp.$$section.$$key=$$saved"
 		fi
 	done
 	# Удаляем только точные строки пересылки, добавленные самим Zarap:

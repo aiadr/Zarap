@@ -1256,6 +1256,19 @@ function bootstrapNote() {
 	]);
 }
 
+function migrationNote(status) {
+	const old = status.legacy_srs;
+	const notes = [];
+	if (old && old.lists.length) {
+		notes.push(E('div', {}, _('При сохранении Zarap удалит списки sing-box (%s) и все правила, которые на них ссылаются (%s). Они уже исключены из формы.').format(old.lists.join(', '), old.rules)));
+		if (old.released.length)
+			notes.push(E('div', {}, _('Без новых правил эти устройства потеряют защиту kill switch и свои резервирования DHCP от Zarap — %s.').format(old.released.join(', '))));
+	}
+	if ([status.bootstrap_dns, status.tunnel_dns].some(value => /^tls:\/\//i.test(value) || /#/.test(value)))
+		notes.push(E('div', {}, _('Xray не поддерживает старые настройки DNS с tls:// или #именем. Перед включением выберите поддерживаемый резолвер, например https://1.1.1.1/dns-query.')));
+	return notes.length ? E('div', { 'class': 'alert-message warning', 'id': 'zarap-migration' }, notes) : '';
+}
+
 // Значение читается из поля, а не из state: change срабатывает по потере
 // фокуса, и набранное, но не покинутое поле иначе уехало бы прежним.
 function tunnelValue() {
@@ -1388,6 +1401,7 @@ return view.extend({
 			tabPane('setup', [
 				E('div', { 'class': 'cbi-section' }, [
 					E('h3', {}, _('Состояние')),
+					migrationNote(status),
 					E('p', { 'class': status.state && status.state.endsWith('_error') ? 'error' : '' }, status.message || _('Состояние неизвестно')),
 					E('p', {}, [
 						statusPill(status.running, _('xray работает'), _('xray остановлен')),

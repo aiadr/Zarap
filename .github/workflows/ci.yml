@@ -64,14 +64,25 @@ jobs:
           sh -n luci-app-zarap/root/etc/init.d/zarap luci-app-zarap/root/etc/uci-defaults/90-zarap
           node --test tests/*.test.mjs
 
-      - name: Build ucode syntax checker
+      - name: Build ucode with the OpenWrt UCI module
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake libjson-c-dev nftables
+          git clone https://github.com/openwrt/libubox.git /tmp/libubox
+          git -C /tmp/libubox checkout 859f7dc923ed3bc9c4f33f8acbd4487fcf1d0bf7
+          git clone https://github.com/openwrt/uci.git /tmp/uci
+          git -C /tmp/uci checkout 74f6277aabffc943d026f406df57c22595134c42
+          export CMAKE_PREFIX_PATH=/tmp/openwrt
+          for project in /tmp/libubox /tmp/uci; do
+            cmake -S "$project" -B "$project/build" -DCMAKE_INSTALL_PREFIX=/tmp/openwrt -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF
+            cmake --build "$project/build" --parallel
+            cmake --install "$project/build"
+          done
           git clone https://github.com/jow-/ucode.git /tmp/ucode
           git -C /tmp/ucode checkout 81205a25437a83e3b9e1eb55ac169be84453d53b
           cmake -S /tmp/ucode -B /tmp/ucode/build \
-            -DUCI_SUPPORT=OFF -DUBUS_SUPPORT=OFF -DULOOP_SUPPORT=OFF \
+            -DUCI_SUPPORT=ON -DUBUS_SUPPORT=OFF -DULOOP_SUPPORT=OFF \
+            -DLIB_SEARCH_PATH='/tmp/ucode/build/*.so' \
             -DRTNL_SUPPORT=OFF -DNL80211_SUPPORT=OFF
           cmake --build /tmp/ucode/build --parallel
 
@@ -99,6 +110,8 @@ jobs:
       - name: Check what needs ucode and xray
         env:
           UCODE_BIN: /tmp/ucode/build/ucode
+          REQUIRE_UCI: '1'
+          LD_LIBRARY_PATH: /tmp/openwrt/lib
           XRAY_BIN: /tmp/xray/xray
         run: node --test tests/*.test.mjs
 

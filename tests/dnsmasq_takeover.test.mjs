@@ -25,7 +25,10 @@ let uci = {
 		let value = store[key(config, section, option)];
 		return value == null ? null : value;
 	},
-	set: function(config, section, option, value) { store[key(config, section, option)] = value; },
+	set: function(config, section, option, value) {
+		if (value === '') delete store[key(config, section, option)];
+		else store[key(config, section, option)] = value;
+	},
 	delete: function(config, section, option) { delete store[key(config, section, option)]; },
 	foreach: function(config, type, fn) {
 		if (config == 'zarap' && type == 'rule') {
@@ -55,12 +58,14 @@ function dnsmasq_section() { return 'cfg01'; }
 		assert.equal(taken['dhcp.cfg01.cachesize'], '0');
 		assert.deepEqual(taken['zarap.main.saved_dns_server'], ['77.88.8.8', '77.88.8.1']);
 		assert.equal(taken['zarap.main.saved_dns_cachesize'], '1000');
-		assert.equal(taken['zarap.main.saved_dns_noresolv'], '');
+		assert.equal(taken['zarap.main.dns_taken'], '1');
+		assert.equal('zarap.main.saved_dns_noresolv' in taken, false);
 
 		const back = runUci({ ...taken }, [], false, true);
 		assert.deepEqual(back['dhcp.cfg01.server'], before['dhcp.cfg01.server']);
 		assert.equal(back['dhcp.cfg01.cachesize'], before['dhcp.cfg01.cachesize']);
 		assert.equal('dhcp.cfg01.noresolv' in back, false);
+		assert.equal('zarap.main.dns_taken' in back, false);
 		for (const key of ['server', 'noresolv', 'cachesize'])
 			assert.equal(`zarap.main.saved_dns_${key}` in back, false);
 	});
