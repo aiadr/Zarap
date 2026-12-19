@@ -309,10 +309,6 @@ function validate_clients(clients) {
 			return input_error('Для устройства ' + mac + ' нужен корректный статический IPv4-адрес');
 		if (seen_mac[mac] || seen_ip[ip])
 			return input_error('MAC- и IPv4-адреса выбранных устройств не должны повторяться');
-		// In the C locale ucode's POSIX character classes operate on bytes.
-		// Match complete UTF-8 sequences for А–я and Ёё, never loose bytes.
-		if (length(name) > 63 || !match(name, /^([A-Za-z0-9_. -]|\xd0[\x90-\xbf\x81]|\xd1[\x80-\x8f\x91])*$/))
-			return input_error('Имя устройства содержит недопустимые символы');
 
 		seen_mac[mac] = true;
 		seen_ip[ip] = true;
@@ -1347,6 +1343,28 @@ function ipv4_in_lan(ip) {
 	return false;
 }
 
+// ucode strings use byte offsets. Check UTF-8 directly so that the locale
+// and the system regexp library cannot change which letters are accepted.
+function valid_client_name(name) {
+	if (length(name) > 63)
+		return false;
+	for (let i = 0; i < length(name); i++) {
+		let c = ord(name, i);
+		if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) ||
+		    (c >= 0x30 && c <= 0x39) || c == 0x20 || c == 0x2d || c == 0x2e || c == 0x5f)
+			continue;
+		if (++i >= length(name))
+			return false;
+		let next = ord(name, i);
+		if (c == 0xd0 && (next == 0x81 || (next >= 0x90 && next <= 0xbf))) // Ё, А–п
+			continue;
+		if (c == 0xd1 && (next == 0x91 || (next >= 0x80 && next <= 0x8f))) // ё, р–я
+			continue;
+		return false;
+	}
+	return true;
+}
+
 // A lease Zarap created is Zarap's to edit: the name and the address shown on
 // the page are the ones that end up in it, so renaming a device or moving it to
 // another address is an ordinary apply. A reservation somebody else wrote is
@@ -1366,11 +1384,15 @@ function resolve_static_leases(clients) {
 		if (existing && !existing.managed) {
 			push(result, {
 				mac: client.mac, ip: existing.ip,
-				name: client.name || existing.name,
+				name: existing.name,
 				has_static_lease: true, foreign_lease: true
 			});
 			continue;
 		}
+		// Only names written by Zarap must follow its naming rules. Ownership
+		// is determined from UCI, never from a flag supplied by the browser.
+		if (!valid_client_name(client.name))
+			return input_error('Имя устройства ' + client.mac + ' содержит недопустимые символы или длиннее 63 байт');
 		let conflict = leases.by_ip[client.ip];
 		if (conflict && conflict.mac != client.mac)
 			return input_error('IPv4-адрес ' + client.ip + ' уже закреплён за ' + conflict.mac);

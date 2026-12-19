@@ -26,7 +26,7 @@ describe('UCI on disk', { skip: !hasUci && 'no ucode UCI module' }, () => {
 		'result_error', 'input_error', 'parse_resolver', 'parse_bootstrap', 'parse_tunnel_dns',
 		'validate_outbounds', 'validate_rulesets', 'validate_ruleset_detour', 'validate_ruleset_interval',
 		'is_private_mac', 'ipv4_number', 'ipv4_text', 'address_suggester', 'device_list',
-		'resolve_static_leases', 'validate_rules', 'valid_target', 'validate_clients', 'validate_request'
+		'valid_client_name', 'resolve_static_leases', 'validate_rules', 'valid_target', 'validate_clients', 'validate_request'
 	]);
 
 	function run(t, zarap, dhcp, script) {
@@ -236,17 +236,28 @@ printf('%J', [policy, original, off, saved_policy()]);`);
 		assert.deepEqual(off.dns.server, ['8.8.8.8']);
 	});
 
+	test('managed names allow Russian UTF-8 and enforce the byte limit regardless of a supplied ownership flag', t => {
+		const names = ['АЯая Ёё ПпРр-Z9_.', 'а'.repeat(31) + 'z', 'а'.repeat(32), 'TV (room)', 'і', 'ё!', 'A<B'];
+		const result = run(t, 'config zarap main', 'config dnsmasq dns', `
+let accepted = map(${JSON.stringify(names)}, function(name) {
+	let checked = validate_clients([{ mac:'00:11:22:33:44:55', ip:'192.168.8.2', name:name, foreign_lease:true }]);
+	return checked.ok && resolve_static_leases(checked.clients).ok;
+});
+printf('%J', accepted);`);
+		assert.deepEqual(result, [true, true, false, false, false, false, false]);
+	});
+
 	test('import previews local leases, rejects a DHCP race and guards the imported MACs after reload', t => {
 		const result = run(t, 'config zarap main', `config dnsmasq dns
 config host local
 	option mac '00:11:22:33:44:55'
 	option ip '192.168.8.2'
-	option name existing`, `
+	option name 'TV (Room №1) +'`, `
 let macs = ['00:11:22:33:44:55', '10:20:30:40:50:60', 'FC:D2:02:D3:28:63'];
 dynamic[macs[1]] = { ip:'192.168.8.3', name:'old' };
 let preview = device_list([], 'direct', macs);
 let clients = map(preview, function(d) {
-	return { mac:d.mac, name:'Планшет', ip:d.ip || d.suggested_ip };
+	return { mac:d.mac, name:d.foreign_lease ? 'Ignored (old)' : 'Планшет', ip:d.ip || d.suggested_ip };
 });
 let checked = validate_clients(clients);
 if (!checked.ok) die(checked.error);
@@ -255,6 +266,7 @@ let stale = resolve_static_leases(checked.clients);
 delete dynamic['00:00:00:00:00:11'];
 let resolved = resolve_static_leases(checked.clients);
 if (!resolved.ok) die(resolved.error);
+if (resolved.clients[0].name != 'TV (Room №1) +') die('foreign lease name was replaced');
 apply(false, false, [{ clients:macs, target:'block' }], [], resolved.clients);
 let saved = saved_rules(), after = static_leases().by_mac;
 let guarded = map(keys(guarded_macs(saved)), function(mac) { return after[mac].ip; });
@@ -264,7 +276,7 @@ printf('%J', { preview:preview, stale:stale, after:after, nft:nft_config(guarded
 		assert.equal(result.preview[2].suggested_ip, '192.168.8.4');
 		assert.equal(result.stale.ok, false);
 		assert.match(result.stale.error, /DHCP/);
-		assert.equal(result.after['00:11:22:33:44:55'].name, 'existing');
+		assert.equal(result.after['00:11:22:33:44:55'].name, 'TV (Room №1) +');
 		assert.equal(result.after['10:20:30:40:50:60'].name, 'Планшет');
 		assert.equal(result.after['FC:D2:02:D3:28:63'].name, 'Планшет');
 		assert.match(result.nft, /elements = \{ 192\.168\.8\.2, 192\.168\.8\.3, 192\.168\.8\.4 \}/);

@@ -1215,27 +1215,40 @@ test('clipboard matches JSON, requires confirmation for lost protection and pres
   await page.evaluate(() => {
     window.__statusOverride = {
       rules: [{ clients: ['FC:D2:02:D3:28:63'], target: 'block' }],
-      devices: [{ mac: '00:11:22:33:44:55', name: 'Static', ip: '10.0.0.55', foreign_lease: true }]
+      devices: [
+        { mac: '00:11:22:33:44:55', name: 'TV (Room №1)', ip: '10.0.0.55', foreign_lease: true },
+        { mac: 'FC:D2:02:D3:28:63', name: 'Телефон', ip: '10.0.0.2' }
+      ]
     };
   });
   const modal = await startImport(page);
   await modal.getByText('Вставить из буфера').click();
   await expect(modal.locator('textarea')).toHaveValue(text);
   await modal.getByText('Предпросмотр', { exact: true }).click();
-  await expect(modal).toContainText('FC:D2:02:D3:28:63');
-  await expect(modal).toContainText('Static · 00:11:22:33:44:55 → 10.0.0.55');
+  await expect(modal).toContainText('Телефон · FC:D2:02:D3:28:63');
+  await expect(modal).toContainText('TV (Room №1) · 00:11:22:33:44:55 → 10.0.0.55');
   await expect(modal).toContainText('укажите IPv4 вручную');
   const load = modal.getByText('Загрузить в редактор');
   await expect(load).toBeDisabled();
   await modal.getByRole('checkbox').check();
   await load.click();
+  const foreign = page.locator('tr[data-mac="00:11:22:33:44:55"]');
+  await expect(foreign.locator('input[data-field="ip"]')).not.toBeEditable();
+  await expect(foreign.locator('input[data-field="name"]')).not.toBeEditable();
+  await expect(foreign).toContainText('заданы вне Zarap');
+  await page.getByText('Устройства…', { exact: true }).first().click();
+  const check = modal.locator('input[data-mac="00:11:22:33:44:55"]');
+  await check.uncheck();
+  await check.check();
+  await expect(check.locator('xpath=ancestor::tr').locator('input[data-field="name"]')).not.toBeEditable();
+  await modal.getByText('Отмена', { exact: true }).click();
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   expect(await page.evaluate(() => window.__rpcCalls.some(c => c.method === 'apply'))).toBe(false);
   await page.locator('tr[data-mac="10:20:30:40:50:60"] input[data-field="ip"]').fill('10.0.0.9');
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   const apply = applyArgs(await page.evaluate(() => window.__rpcCalls.find(c => c.method === 'apply')));
   expect(apply.clients).toEqual([
-    { mac: '00:11:22:33:44:55', name: 'Static', ip: '10.0.0.55' },
+    { mac: '00:11:22:33:44:55', name: 'TV (Room №1)', ip: '10.0.0.55' },
     { mac: '10:20:30:40:50:60', name: 'Планшет', ip: '10.0.0.9' }
   ]);
 });
@@ -1254,7 +1267,12 @@ test('rejects malformed, incomplete or inconsistent transfers before RPC and lea
     doc => { doc.config.rules[0].target = 'out_99'; },
     doc => { doc.config.rules[0].rule_sets = ['rs_2:test']; },
     doc => { doc.config.clients[0].ip = '192.168.1.10'; },
-    doc => { doc.config.outbounds[0].label = '<img src=x>'; }
+    doc => { doc.config.outbounds[0].label = 'bad\nlabel'; },
+    doc => { doc.config.rulesets[0].url = 'https://example.org/file.SRS?test'; },
+    doc => { doc.config.rules[0].domains = ['Example.org', 'example.org']; },
+    doc => { doc.config.rules[0].ports = ['443', '0443']; },
+    doc => { doc.config.rules[0].ip_cidr = ['10.0.0.1', '10.0.0.1/32']; },
+    doc => { doc.config.rules[0].rule_sets = ['rs_1:test', 'rs_1:test']; }
   ]) {
     const doc = JSON.parse(text);
     change(doc);
@@ -1294,4 +1312,43 @@ test('plain HTTP allows manual copy and paste without Clipboard API or automatic
   await modal.getByText('Загрузить в редактор').click();
   expect(await transferFile(page)).toBe(text);
   expect(await page.evaluate(() => window.__rpcCalls.some(c => c.method === 'apply'))).toBe(false);
+});
+
+test('names with angle brackets remain literal text through import and export', async ({ page }) => {
+  await openZarap(page);
+  const doc = JSON.parse(await transferFile(page));
+  doc.config.outbounds[0].label = 'VPN <img src=x>';
+  doc.config.rulesets[0].label = 'Список <b>1</b>';
+  doc.config.rules[0].rule_sets = ['rs_1:test'];
+  doc.config.clients[0].name = 'TV <i>2</i>';
+  const modal = await startImport(page);
+  await modal.locator('textarea').fill(JSON.stringify(doc));
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await expect(modal).toContainText('TV <i>2</i>');
+  await modal.getByText('Загрузить в редактор').click();
+  await expect(page.locator('#zarap-outbounds-body')).toContainText('VPN <img src=x>');
+  await expect(page.locator('#zarap-rules-body')).toContainText('Список <b>1</b>');
+  await expect(page.locator('#zarap-rules-body')).toContainText('TV <i>2</i>');
+  await expect(page.locator('#app img, #app b, #app i')).toHaveCount(0);
+  expect(JSON.parse(await transferFile(page))).toEqual(doc);
+});
+
+test('export calls out a pending VLESS link and an empty device list has no disabled warning', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__statusOverride = { enabled: false, rules: [{ clients: [], domains: ['example.org'], target: 'block' }] };
+  });
+  await openZarap(page);
+  const link = page.locator('#zarap-link');
+  await link.fill(validLink);
+  await openMaintenance(page);
+  await page.getByText('Скопировать настройки').click();
+  await expect(page.getByText(/Ссылка вставлена/)).toBeVisible();
+  await expect(link).toBeFocused();
+  await link.fill('');
+  const text = await transferFile(page);
+  const modal = await startImport(page);
+  await modal.locator('textarea').fill(text);
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await expect(modal).toContainText('устройств с kill switch — 0');
+  await expect(modal).not.toContainText('Zarap выключен');
 });

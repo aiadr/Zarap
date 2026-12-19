@@ -41,13 +41,13 @@ function notify(result, successText) {
 
 	const title = titles[result && result.kind];
 	const nodes = [ E('p', {}, [ title ? E('strong', {}, title + ': ') : '',
-		(result && result.error) || _('Неизвестная ошибка') ]) ];
+		document.createTextNode((result && result.error) || _('Неизвестная ошибка')) ]) ];
 	// Backends attach the underlying tool output here; dropping it left the
 	// user with a bare "unknown error" and nothing to act on.
 	if (result && result.details)
 		nodes.push(E('pre', {
 			'style': 'max-height:12em;overflow:auto;white-space:pre-wrap;margin:.5em 0 0'
-		}, result.details));
+		}, document.createTextNode(result.details)));
 	ui.addNotification(null, nodes, 'error');
 	return false;
 }
@@ -242,14 +242,19 @@ function devicesMissingAddress() {
 // Everything the page can answer on its own before a round trip. A link left in
 // the field was never turned into a connection, and the field is not what gets
 // submitted — the list is — so it would be dropped without a word.
-function readyToSend() {
+function linkAdded() {
 	const field = document.querySelector('#zarap-link');
 	if (field && field.value.trim()) {
 		ui.addNotification(null, E('p', {}, _('Ссылка вставлена, но подключение ещё не добавлено: нажмите «Добавить» рядом с полем.')), 'error');
+		selectTab('setup');
 		field.focus();
 		return false;
 	}
-	return addressesReady();
+	return true;
+}
+
+function readyToSend() {
+	return linkAdded() && addressesReady();
 }
 
 // True when every device a rule names carries an address. Otherwise it says
@@ -259,8 +264,8 @@ function addressesReady() {
 	if (!missing.length)
 		return true;
 
-	ui.addNotification(null, E('p', {}, _('Устройству %s нужен статический IPv4-адрес из LAN-подсети: заполните поле «Статический IPv4» в таблице устройств.')
-		.format(missing.map(function(device) { return deviceLabel(device.mac); }).join(', '))), 'error');
+	ui.addNotification(null, E('p', {}, document.createTextNode(_('Устройству %s нужен статический IPv4-адрес из LAN-подсети: заполните поле «Статический IPv4» в таблице устройств.')
+		.format(missing.map(function(device) { return deviceLabel(device.mac); }).join(', ')))), 'error');
 	const field = document.querySelector('tr[data-mac="%s"] input[data-field="ip"]'.format(missing[0].mac));
 	if (field) {
 		field.scrollIntoView({ block: 'center' });
@@ -305,8 +310,12 @@ function isUsed(tag) {
 		|| state.rules.some(function(rule) { return rule.target === tag; });
 }
 
-// Only devices a rule names carry a lease, and those are exactly the ones the
-// apply has to send back. The rest of the table is there to be looked at.
+function clientName(device) {
+	const name = (device.name || '').trim();
+	return name === 'Устройство ' + device.mac ? '' : name;
+}
+
+// Only devices named by a rule carry a lease and belong in apply.
 function leasedClients() {
 	const guarded = guardedMacs();
 	return state.devices
@@ -314,7 +323,7 @@ function leasedClients() {
 		.map(function(device) {
 			return {
 				mac: device.mac,
-				name: device.name === 'Устройство ' + device.mac ? '' : (device.name || '').trim(),
+				name: clientName(device),
 				ip: (device.ip || '').trim()
 			};
 		});
@@ -379,13 +388,19 @@ function targetLabel(target) {
 	return match && match.label ? '%s (%s)'.format(match.label, target) : target;
 }
 
-// Edits go straight into the state so a redraw cannot lose them.
+const FOREIGN_LEASE_NOTE = _('Имя и адрес заданы вне Zarap. Измените их в статических записях DHCP.');
+
 function bindField(device, field, placeholder) {
 	const input = E('input', {
 		'class': 'cbi-input-text', 'data-field': field,
 		'value': device[field] || '', 'placeholder': placeholder
 	});
-	input.addEventListener('input', function() { device[field] = input.value; });
+	if (device.foreign_lease) {
+		input.readOnly = true;
+		input.title = FOREIGN_LEASE_NOTE;
+	}
+	else
+		input.addEventListener('input', function() { device[field] = input.value; });
 	return input;
 }
 
@@ -395,7 +410,7 @@ function bindField(device, field, placeholder) {
 // answer off.
 function routingCell(mac) {
 	const routing = deviceRouting(mac);
-	const label = targetLabel(routing.target);
+	const label = document.createTextNode(targetLabel(routing.target));
 	if (!routing.partial.length)
 		return E('span', { 'data-field': 'target' }, label);
 	return E('span', { 'data-field': 'target' }, [
@@ -417,7 +432,7 @@ function deviceRow(device) {
 	}, [
 		E('td', { 'class': 'td' }, guarded
 			? [ bindField(device, 'name', _('Имя устройства')) ]
-			: (device.name || '')),
+			: document.createTextNode(device.name || '')),
 		E('td', { 'class': 'td' }, device.mac),
 		E('td', { 'class': 'td' }, guarded
 			? [ bindField(device, 'ip', '192.168.1.100') ]
@@ -429,6 +444,7 @@ function deviceRow(device) {
 				? statusPill(false, '', _('kill switch после применения'))
 				: killSwitch ? statusPill(true, _(' kill switch'), '') : '',
 			device.wireless && device.network ? E('small', {}, ' Wi-Fi: ' + device.network) : '',
+			guarded && device.foreign_lease ? E('div', {}, FOREIGN_LEASE_NOTE) : '',
 			unavailable ? E('div', { 'class': 'error' }, reason) : ''
 		])
 	]);
@@ -478,7 +494,7 @@ function linkCell(outbound) {
 		'style': 'margin-left:.5em',
 		'click': function(ev) {
 			shown = !shown;
-			dom.content(text, shown ? outbound.link : HIDDEN_LINK);
+			text.textContent = shown ? outbound.link : HIDDEN_LINK;
 			dom.content(ev.currentTarget, shown ? _('Скрыть') : _('Показать'));
 		}
 	}, _('Показать'));
@@ -489,7 +505,7 @@ function outboundRow(outbound, owner) {
 	const used = referrers(outbound.tag);
 	return E('tr', { 'class': 'tr', 'data-tag': outbound.tag }, [
 		E('td', { 'class': 'td' }, outbound.tag),
-		E('td', { 'class': 'td' }, outbound.label || '—'),
+		E('td', { 'class': 'td' }, document.createTextNode(outbound.label || '—')),
 		linkCell(outbound),
 		E('td', { 'class': 'td' }, [
 			// Usable in a rule already, but only on this page until an apply
@@ -531,8 +547,8 @@ function confirmRuleRemoval(index, owner) {
 
 	ui.showModal(_('Удалить правило?'), [
 		E('p', {}, losing.length
-			? _('Устройства получат прямой выход в интернет и лишатся закреплённого адреса: %s.')
-				.format(losing.map(deviceLabel).join(', '))
+			? document.createTextNode(_('Устройства получат прямой выход в интернет и лишатся закреплённого адреса: %s.')
+				.format(losing.map(deviceLabel).join(', ')))
 			: _('Эти устройства названы и другими правилами, поэтому останутся под kill switch.')),
 		E('div', { 'class': 'right', 'style': ACTION_ROW }, [
 			E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Отмена')),
@@ -609,7 +625,7 @@ function devicePicker(rule, owner, onDone) {
 			// is ticked.
 			const name = bindField(device, 'name', _('Имя устройства'));
 			name.disabled = blocked || !chosen[device.mac];
-			name.title = name.disabled && !blocked
+			name.title = device.foreign_lease ? FOREIGN_LEASE_NOTE : name.disabled && !blocked
 				? _('Отметьте устройство, чтобы задать имя') : '';
 			const box = E('input', {
 				'type': 'checkbox',
@@ -624,7 +640,7 @@ function devicePicker(rule, owner, onDone) {
 				else
 					delete chosen[device.mac];
 				name.disabled = !box.checked;
-				name.title = box.checked ? '' : _('Отметьте устройство, чтобы задать имя');
+				name.title = device.foreign_lease ? FOREIGN_LEASE_NOTE : box.checked ? '' : _('Отметьте устройство, чтобы задать имя');
 			});
 			return E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td' }, [ box ]),
@@ -719,8 +735,8 @@ function devicePicker(rule, owner, onDone) {
 // от домашних.
 function confirmBlanketBlock(select, previous, rule, owner) {
 	ui.showModal(_('Заблокировать для всех?'), [
-		E('p', {}, _('Правило не называет устройств, поэтому запрет коснётся всей локальной сети: %s.')
-			.format(destinationSummary(rule))),
+		E('p', {}, document.createTextNode(_('Правило не называет устройств, поэтому запрет коснётся всей локальной сети: %s.')
+			.format(destinationSummary(rule)))),
 		E('div', { 'class': 'right', 'style': ACTION_ROW }, [
 			E('button', {
 				'class': 'btn',
@@ -750,7 +766,7 @@ function targetSelect(current, onChange) {
 		}))
 		.concat([ { value: 'block', text: _('заблокировать') } ]);
 	options.forEach(function(option) {
-		select.appendChild(E('option', { 'value': option.value }, option.text));
+		select.appendChild(E('option', { 'value': option.value }, document.createTextNode(option.text)));
 	});
 	// Set through the property rather than a selected attribute: the value is
 	// what the change handler reads back, and this needs no help from however
@@ -980,7 +996,7 @@ function categoryPicker(source, chosen) {
 		matches.scrollTop = 0;
 		draw();
 	});
-	dom.content(panel, [ E('strong', {}, source.label || source.tag),
+	dom.content(panel, [ E('strong', {}, document.createTextNode(source.label || source.tag)),
 		E('small', {}, ' · ' + source.kind), chips, body ]);
 	draw();
 	return panel;
@@ -1061,7 +1077,7 @@ function ruleRow(rule, index, owner) {
 	return E('tr', { 'class': 'tr', 'data-rule': String(index) }, [
 		E('td', { 'class': 'td' }, String(index + 1)),
 		E('td', { 'class': 'td' }, [
-			E('span', { 'data-field': 'clients' }, sourceSummary(rule)),
+			E('span', { 'data-field': 'clients' }, document.createTextNode(sourceSummary(rule))),
 			E('button', {
 				'class': 'btn cbi-button-neutral',
 				'style': 'margin-left:.5em',
@@ -1071,7 +1087,7 @@ function ruleRow(rule, index, owner) {
 			}, _('Устройства…'))
 		]),
 		E('td', { 'class': 'td' }, [
-			E('span', { 'data-field': 'destination' }, destinationSummary(rule)),
+			E('span', { 'data-field': 'destination' }, document.createTextNode(destinationSummary(rule))),
 			state.migrationLabels.has(rule)
 				? E('div', {}, statusPill(false, '', state.migrationLabels.get(rule))) : '',
 			E('button', {
@@ -1156,7 +1172,7 @@ function rulesetRow(ruleset, owner) {
 		_('категорий: %d').format(info.count || (info.categories ? info.categories.length : 0)) : ' · ' + _('не загружен'));
 	const tight = info && state.cache.free && info.size + CACHE_WARNING > state.cache.free;
 	return E('tr', { 'class': 'tr', 'data-ruleset': ruleset.tag }, [
-		E('td', { 'class': 'td' }, ruleset.label || ruleset.tag),
+		E('td', { 'class': 'td' }, document.createTextNode(ruleset.label || ruleset.tag)),
 		E('td', { 'class': 'td' }, [ E('span', {}, spec),
 			tight ? E('div', { 'class': 'error' }, _('Для хранения и обновления файла может не хватить места')) : '' ]),
 		E('td', { 'class': 'td' }, E('code', { 'style': 'word-break:break-all' }, ruleset.url)),
@@ -1204,7 +1220,7 @@ function rulesetDetourRow() {
 	});
 	const options = [ E('option', { 'value': 'direct' }, _('напрямую')) ]
 		.concat(state.outbounds.map(function(outbound) {
-			return E('option', { 'value': outbound.tag }, outbound.label || outbound.tag);
+			return E('option', { 'value': outbound.tag }, document.createTextNode(outbound.label || outbound.tag));
 		}));
 	if (missing)
 		options.push(E('option', { 'value': state.rulesetDetour }, state.rulesetDetour));
@@ -1518,6 +1534,8 @@ function tabPane(id, sections) {
 const TRANSFER_LIMIT = 1024 * 1024;
 
 function exportPolicy() {
+	if (!linkAdded())
+		return null;
 	const config = {
 		outbounds: submittedOutbounds(), rules: state.rules, rulesets: state.rulesets,
 		ruleset_detour: state.rulesetDetour, ruleset_interval: state.rulesetInterval,
@@ -1561,8 +1579,15 @@ function parseTransfer(text) {
 		check(item && typeof item === 'object' && !Array.isArray(item) &&
 			Object.keys(item).length === keys.length && keys.every(key => Object.hasOwn(item, key)));
 	}
+	// Labels and names are displayed as text nodes, including literal '<'.
+	function plainText(value) {
+		return typeof value === 'string' && !/[\x00-\x1f\x7f]/.test(value);
+	}
 	function string(value) {
-		return typeof value === 'string' && !/[<\x00-\x1f]/.test(value);
+		return plainText(value) && !value.includes('<');
+	}
+	function unique(values, normalize) {
+		return new Set(values.map(normalize)).size === values.length;
 	}
 
 	const config = doc.config;
@@ -1575,7 +1600,8 @@ function parseTransfer(text) {
 	for (const out of config.outbounds) {
 		fields(out, 'tag label link');
 		check(string(out.tag) && /^out_\d+$/.test(out.tag) && !targets.has(out.tag) &&
-			string(out.label) && string(out.link) && out.link.startsWith('vless://'), _('Проверьте подключения в экспорте.'));
+			plainText(out.label) && plainText(out.link) && out.link.startsWith('vless://') &&
+			!out.link.split('#', 1)[0].includes('<'), _('Проверьте подключения в экспорте.'));
 		targets.add(out.tag);
 	}
 	check(targets.has(config.final) && targets.has(config.ruleset_detour) && config.ruleset_detour !== 'block',
@@ -1583,8 +1609,9 @@ function parseTransfer(text) {
 	for (const source of config.rulesets) {
 		fields(source, 'tag label url kind');
 		check(string(source.tag) && /^rs_\d+$/.test(source.tag) && !sources.has(source.tag) &&
-			string(source.label) && ['geosite', 'geoip'].includes(source.kind) && string(source.url) &&
+			plainText(source.label) && ['geosite', 'geoip'].includes(source.kind) && string(source.url) &&
 			/^https:\/\/[!-~]+$/.test(source.url) && !urls.has(source.url), _('Проверьте источники списков в экспорте.'));
+		check(!/^[^?#]*\.srs([?#]|$)/i.test(source.url), _('Xray не поддерживает списки sing-box (.srs). Выберите файл .dat'));
 		sources.add(source.tag);
 		urls.add(source.url);
 	}
@@ -1593,8 +1620,9 @@ function parseTransfer(text) {
 	for (const client of config.clients) {
 		fields(client, 'mac name');
 		const mac = string(client.mac) && normalizeMac(client.mac);
-		check(mac && !isPrivateMac(mac) && !devices.has(mac) && string(client.name),
-			_('Проверьте имена и MAC устройств. Приватные и повторяющиеся MAC недопустимы.'));
+		check(mac && !isPrivateMac(mac) && !devices.has(mac),
+			_('Проверьте MAC устройств. Приватные и повторяющиеся MAC недопустимы.'));
+		check(plainText(client.name), _('Проверьте имя устройства %s.').format(mac));
 		client.mac = mac;
 		devices.add(mac);
 	}
@@ -1611,6 +1639,14 @@ function parseTransfer(text) {
 			rule.domains.every(value => !checkDomain(value)) && rule.ip_cidr.every(value => !checkRange(value)) &&
 			rule.ports.every(value => !checkPort(value)) && rule.rule_sets.every(ref =>
 				/^rs_\d+:[a-z0-9_!@.-]{1,64}$/.test(ref) && sources.has(ref.split(':')[0])), message);
+		// Treat bare IPv4 as /32 and compare numeric ranges like validate_rule_list.
+		check(unique(rule.domains, value => value.trim().toLowerCase()) &&
+			unique(rule.rule_sets, value => value) &&
+			unique(rule.ports, value => value.split(':').map(Number).join(':')) &&
+			unique(rule.ip_cidr, value => {
+				const [address, mask = '32'] = value.trim().split('/');
+				return address + '/' + Number(mask);
+			}), _('В правиле №%s повторяется условие.').format(index + 1));
 	}
 	check(used.size === devices.size, _('Список устройств не совпадает с MAC в правилах.'));
 	return config;
@@ -1629,8 +1665,7 @@ function previewTransfer(config, local) {
 		}
 		if (!item.foreign_lease && name)
 			item.name = name;
-		if (item.name === 'Устройство ' + mac)
-			item.name = '';
+		item.name = clientName(item);
 		const address = item.ip || item.suggested_ip;
 		rows.push(E('li', {}, [
 			document.createTextNode((item.name ? item.name + ' · ' : '') + mac + ' → ' + (address || _('укажите IPv4 вручную'))),
@@ -1668,11 +1703,15 @@ function previewTransfer(config, local) {
 			.format(config.outbounds.length, config.rules.length, config.rulesets.length, clients.size)),
 		E('ul', { 'style': 'max-height:14em;overflow:auto;overflow-wrap:anywhere;padding-left:1em' }, rows),
 		E('p', {}, _('Импорт заменит настройки в редакторе, включая несохранённые изменения. Роутер изменит правила только после применения.')),
-		document.querySelector('#zarap-enabled').checked ? '' :
+		!clients.size || document.querySelector('#zarap-enabled').checked ? '' :
 			E('p', { 'class': 'alert-message warning' }, _('Zarap выключен. Если оставить его выключенным, после применения kill switch закроет устройствам из правил выход в интернет.')),
 		removed.size ? E('div', { 'class': 'alert-message warning' }, [
 			E('p', {}, _('После применения эти устройства потеряют kill switch и смогут выйти напрямую в WAN. Zarap удалит созданные им привязки DHCP.')),
-			E('p', {}, Array.from(removed).join(', ')),
+			E('ul', { 'style': 'overflow-wrap:anywhere;padding-left:1em' }, Array.from(removed, mac => {
+				const item = devices.get(mac);
+				const name = item && clientName(item);
+				return E('li', {}, document.createTextNode(name ? name + ' · ' + mac : mac));
+			})),
 			E('label', {}, [confirm, _(' Подтверждаю снятие защиты с этих устройств')])
 		]) : '',
 		E('div', { 'style': ACTION_ROW }, [
