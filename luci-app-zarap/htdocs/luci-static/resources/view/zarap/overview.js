@@ -4,7 +4,7 @@
 'require ui';
 'require view';
 
-const callStatus = rpc.declare({ object: 'zarap', method: 'status' });
+const callStatus = rpc.declare({ object: 'zarap', method: 'status', params: [ 'include_macs' ] });
 const callValidate = rpc.declare({ object: 'zarap', method: 'validate', params: [ 'outbounds', 'rules', 'rulesets', 'ruleset_detour', 'ruleset_interval', 'bootstrap_dns', 'resolve_all', 'tunnel_dns', 'clients', 'final' ] });
 const callApply = rpc.declare({ object: 'zarap', method: 'apply', params: [ 'enabled', 'outbounds', 'rules', 'rulesets', 'ruleset_detour', 'ruleset_interval', 'bootstrap_dns', 'resolve_all', 'tunnel_dns', 'clients', 'final' ] });
 const callRestart = rpc.declare({ object: 'zarap', method: 'restart' });
@@ -123,6 +123,7 @@ const state = {
 	dns: { forwarded: 0 },
 	final: 'direct',
 	devices: [],
+	appliedMacs: new Set(),
 	// Whether the kill switch chains are loaded, reported by the router. Only
 	// affects how a guarded device is labelled, never whether it is guarded.
 	firewall: false
@@ -135,13 +136,27 @@ function rulesetSnapshot() {
 
 function loadState(status) {
 	state.enabled = !!status.enabled;
+	loadPolicy(status, false);
+	state.catalog.clear();
+	state.hasAppliedSources = (status.rulesets || []).some(source => source.in_use);
+	for (const source of status.rulesets || [])
+		if (source.size)
+			state.catalog.set(source.url, source);
+	state.appliedRulesets = rulesetSnapshot();
+	state.appliedMacs = new Set(Object.keys(guardedMacs()));
+	state.cache = status.cache || { size: 0, free: 0 };
+	state.dns = status.dns || { forwarded: 0 };
+	state.firewall = !!status.firewall;
+	state.devices = (status.devices || []).map(device => Object.assign({}, device));
+}
+
+function loadPolicy(status, pending) {
 	state.outbounds = (status.outbounds || []).map(function(outbound) {
 		return {
 			tag: outbound.tag,
 			label: outbound.label || '',
 			link: outbound.link || '',
-			// Everything status returns is already on the router.
-			pending: false
+			pending: pending
 		};
 	});
 	// Every condition is carried: what an apply submits is this list, so one
@@ -168,11 +183,7 @@ function loadState(status) {
 			state.migrationLabels.set(state.rules[number - 1], _('Блокировка вместо .srs'));
 	// apply переписывает секции целиком, поэтому список уезжает обратно вместе
 	// со всем остальным — и потерянный здесь набор был бы удалён с роутера.
-	state.catalog.clear();
-	state.hasAppliedSources = (status.rulesets || []).some(source => source.in_use);
 	state.rulesets = (status.rulesets || []).map(function(ruleset) {
-		if (ruleset.size)
-			state.catalog.set(ruleset.url, ruleset);
 		return {
 			tag: ruleset.tag,
 			label: ruleset.label || '',
@@ -180,19 +191,12 @@ function loadState(status) {
 			kind: ruleset.kind || 'geosite'
 		};
 	});
-	state.appliedRulesets = rulesetSnapshot();
 	state.rulesetDetour = status.ruleset_detour || 'direct';
 	state.rulesetInterval = status.ruleset_interval != null ? status.ruleset_interval : '1d';
 	state.bootstrapDns = status.bootstrap_dns || 'local';
 	state.resolveAll = !!status.resolve_all;
 	state.tunnelDns = status.tunnel_dns || 'https://1.1.1.1/dns-query';
-	state.cache = status.cache || { size: 0, free: 0 };
-	state.dns = status.dns || { forwarded: 0 };
 	state.final = status.final || 'direct';
-	state.firewall = !!status.firewall;
-	state.devices = (status.devices || []).map(function(device) {
-		return Object.assign({}, device);
-	});
 }
 
 // Which devices the kill switch holds, worked out from the rules on this page
@@ -310,7 +314,7 @@ function leasedClients() {
 		.map(function(device) {
 			return {
 				mac: device.mac,
-				name: (device.name || '').trim(),
+				name: device.name === 'Устройство ' + device.mac ? '' : (device.name || '').trim(),
 				ip: (device.ip || '').trim()
 			};
 		});
@@ -421,7 +425,9 @@ function deviceRow(device) {
 		E('td', { 'class': 'td' }, [ routingCell(device.mac) ]),
 		E('td', { 'class': 'td' }, [
 			device.connected ? statusPill(true, _('в сети'), '') : statusPill(false, '', _('не в сети')),
-			killSwitch ? statusPill(true, _(' kill switch'), '') : '',
+			guarded && !state.appliedMacs.has(device.mac)
+				? statusPill(false, '', _('kill switch после применения'))
+				: killSwitch ? statusPill(true, _(' kill switch'), '') : '',
 			device.wireless && device.network ? E('small', {}, ' Wi-Fi: ' + device.network) : '',
 			unavailable ? E('div', { 'class': 'error' }, reason) : ''
 		])
@@ -1283,7 +1289,7 @@ function rulesetRefreshRow(owner) {
 				const result = await callRefreshRulesets();
 				if (result && result.ok) {
 					state.cache = result.cache || state.cache;
-					const status = await L.resolveDefault(callStatus(), {});
+					const status = await L.resolveDefault(callStatus([]), {});
 					const warning = document.querySelector('#zarap-geodata-warning');
 					if (warning && !status.geodata_rollback)
 						warning.remove();
@@ -1507,6 +1513,264 @@ function tabPane(id, sections) {
 	return E('div', { 'id': 'zarap-tab-' + id, 'style': 'display:none' }, sections);
 }
 
+// File and clipboard carry exactly the same policy. A lease belongs to the
+// receiving LAN. Its address, as well as runtime and catalog data, stays local.
+const TRANSFER_LIMIT = 1024 * 1024;
+
+function exportPolicy() {
+	const config = {
+		outbounds: submittedOutbounds(), rules: state.rules, rulesets: state.rulesets,
+		ruleset_detour: state.rulesetDetour, ruleset_interval: state.rulesetInterval,
+		bootstrap_dns: bootstrapValue(), resolve_all: resolveAllValue(), tunnel_dns: tunnelValue(),
+		final: state.final, clients: leasedClients().map(client => ({ mac: client.mac, name: client.name }))
+	};
+	const text = JSON.stringify({ format: 'zarap', version: 1, config: config }, null, 2);
+	// Never offer a file our own importer would reject (e.g. an empty draft rule).
+	try {
+		parseTransfer(text);
+		return text;
+	}
+	catch (error) {
+		ui.addNotification(null, E('p', {}, _('Экспорт невозможен. Проверьте конфигурацию. ') + error.message), 'error');
+		return null;
+	}
+}
+
+// A missing clients field must never turn a restricted rule into a LAN-wide
+// one. Check the whole document and its references before touching the editor.
+// Detailed VLESS, DNS, DHCP and Xray checks still belong to validate/apply.
+function parseTransfer(text) {
+	if (new Blob([text]).size > TRANSFER_LIMIT)
+		throw new Error(_('Максимальный размер файла — 1 МиБ.'));
+	let doc;
+	try {
+		doc = JSON.parse(text.trim());
+	}
+	catch (error) {
+		throw new Error(_('Не удалось прочитать JSON. Проверьте файл или вставленный текст.'));
+	}
+	if (!doc || doc.format !== 'zarap' || doc.version !== 1)
+		throw new Error(_('Нужен экспорт Zarap версии 1.'));
+
+	function check(valid, message) {
+		if (!valid)
+			throw new Error(message || _('Неверная структура настроек Zarap.'));
+	}
+	function fields(item, names) {
+		const keys = names.split(' ');
+		check(item && typeof item === 'object' && !Array.isArray(item) &&
+			Object.keys(item).length === keys.length && keys.every(key => Object.hasOwn(item, key)));
+	}
+	function string(value) {
+		return typeof value === 'string' && !/[<\x00-\x1f]/.test(value);
+	}
+
+	const config = doc.config;
+	fields(config, 'outbounds rules rulesets ruleset_detour ruleset_interval bootstrap_dns resolve_all tunnel_dns final clients');
+	check([config.outbounds, config.rules, config.rulesets, config.clients].every(Array.isArray));
+	check(typeof config.resolve_all === 'boolean' && string(config.bootstrap_dns) && string(config.tunnel_dns));
+	check(string(config.ruleset_interval) && /^(?:[0-9]{1,4}[hd])?$/.test(config.ruleset_interval));
+
+	const targets = new Set(['direct', 'block']), sources = new Set(), urls = new Set();
+	for (const out of config.outbounds) {
+		fields(out, 'tag label link');
+		check(string(out.tag) && /^out_\d+$/.test(out.tag) && !targets.has(out.tag) &&
+			string(out.label) && string(out.link) && out.link.startsWith('vless://'), _('Проверьте подключения в экспорте.'));
+		targets.add(out.tag);
+	}
+	check(targets.has(config.final) && targets.has(config.ruleset_detour) && config.ruleset_detour !== 'block',
+		_('Неизвестная цель маршрутизации или загрузки списков.'));
+	for (const source of config.rulesets) {
+		fields(source, 'tag label url kind');
+		check(string(source.tag) && /^rs_\d+$/.test(source.tag) && !sources.has(source.tag) &&
+			string(source.label) && ['geosite', 'geoip'].includes(source.kind) && string(source.url) &&
+			/^https:\/\/[!-~]+$/.test(source.url) && !urls.has(source.url), _('Проверьте источники списков в экспорте.'));
+		sources.add(source.tag);
+		urls.add(source.url);
+	}
+
+	const devices = new Set(), used = new Set();
+	for (const client of config.clients) {
+		fields(client, 'mac name');
+		const mac = string(client.mac) && normalizeMac(client.mac);
+		check(mac && !isPrivateMac(mac) && !devices.has(mac) && string(client.name),
+			_('Проверьте имена и MAC устройств. Приватные и повторяющиеся MAC недопустимы.'));
+		client.mac = mac;
+		devices.add(mac);
+	}
+	for (const [index, rule] of config.rules.entries()) {
+		const message = _('Проверьте условия, устройства и цель правила №%s.').format(index + 1);
+		fields(rule, 'clients domains rule_sets ip_cidr ports network target');
+		check(['clients', 'domains', 'rule_sets', 'ip_cidr', 'ports'].every(key =>
+			Array.isArray(rule[key]) && rule[key].every(string)), message);
+		rule.clients = rule.clients.map(normalizeMac);
+		check(new Set(rule.clients).size === rule.clients.length && rule.clients.every(mac => devices.has(mac)), message);
+		rule.clients.forEach(mac => used.add(mac));
+		check(targets.has(rule.target) && ['', 'tcp', 'udp'].includes(rule.network) &&
+			(rule.clients.length || isConditional(rule)) &&
+			rule.domains.every(value => !checkDomain(value)) && rule.ip_cidr.every(value => !checkRange(value)) &&
+			rule.ports.every(value => !checkPort(value)) && rule.rule_sets.every(ref =>
+				/^rs_\d+:[a-z0-9_!@.-]{1,64}$/.test(ref) && sources.has(ref.split(':')[0])), message);
+	}
+	check(used.size === devices.size, _('Список устройств не совпадает с MAC в правилах.'));
+	return config;
+}
+
+function previewTransfer(config, local) {
+	const clients = new Map(config.clients.map(client => [client.mac, client.name]));
+	const devices = new Map(local.devices.map(item => [item.mac, item]));
+	const removed = new Set(local.rules.flatMap(rule => rule.clients || []).filter(mac => !clients.has(mac)));
+	const rows = [];
+	for (const [mac, name] of clients) {
+		let item = devices.get(mac);
+		if (!item) {
+			item = { mac: mac, ip: '', connected: false };
+			devices.set(mac, item);
+		}
+		if (!item.foreign_lease && name)
+			item.name = name;
+		if (item.name === 'Устройство ' + mac)
+			item.name = '';
+		const address = item.ip || item.suggested_ip;
+		rows.push(E('li', {}, [
+			document.createTextNode((item.name ? item.name + ' · ' : '') + mac + ' → ' + (address || _('укажите IPv4 вручную'))),
+			item.foreign_lease ? _(' (имя и адрес из локальной записи DHCP)') : '',
+			!item.ip && address ? _(' (предложен)') : ''
+		]));
+	}
+	const confirm = E('input', { 'type': 'checkbox' });
+	const load = E('button', {
+		'class': 'btn cbi-button-positive important', 'disabled': removed.size ? '' : null,
+		'click': function() {
+			if (removed.size && !confirm.checked)
+				return;
+			loadState(local);
+			loadPolicy(config, true);
+			state.devices = Array.from(devices.values());
+			document.querySelector('#zarap-bootstrap-dns').value = state.bootstrapDns;
+			document.querySelector('#zarap-tunnel-dns').value = state.tunnelDns;
+			document.querySelector('#zarap-resolve-all').checked = state.resolveAll;
+			for (const id of ['zarap-link', 'zarap-ruleset-url', 'zarap-ruleset-label'])
+				document.getElementById(id).value = '';
+			const migration = document.querySelector('#zarap-migration');
+			if (migration)
+				migration.remove();
+			ui.hideModal();
+			selectTab('setup');
+			refresh();
+			ui.addNotification(null, E('p', {}, _('Настройки загружены в редактор. Проверьте адреса и переключатель «Включить Zarap», затем нажмите «Сохранить и применить».')), 'info');
+			addressesReady();
+		}
+	}, _('Загрузить в редактор'));
+	confirm.addEventListener('change', function() { load.disabled = !confirm.checked; });
+	ui.showModal(_('Перенос настроек'), [
+		E('p', {}, _('Подключений — %s, правил — %s, списков — %s, устройств с kill switch — %s.')
+			.format(config.outbounds.length, config.rules.length, config.rulesets.length, clients.size)),
+		E('ul', { 'style': 'max-height:14em;overflow:auto;overflow-wrap:anywhere;padding-left:1em' }, rows),
+		E('p', {}, _('Импорт заменит настройки в редакторе, включая несохранённые изменения. Роутер изменит правила только после применения.')),
+		document.querySelector('#zarap-enabled').checked ? '' :
+			E('p', { 'class': 'alert-message warning' }, _('Zarap выключен. Если оставить его выключенным, после применения kill switch закроет устройствам из правил выход в интернет.')),
+		removed.size ? E('div', { 'class': 'alert-message warning' }, [
+			E('p', {}, _('После применения эти устройства потеряют kill switch и смогут выйти напрямую в WAN. Zarap удалит созданные им привязки DHCP.')),
+			E('p', {}, Array.from(removed).join(', ')),
+			E('label', {}, [confirm, _(' Подтверждаю снятие защиты с этих устройств')])
+		]) : '',
+		E('div', { 'style': ACTION_ROW }, [
+			E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Отмена')), load
+		])
+	]);
+}
+
+function importDialog() {
+	const file = E('input', { 'type': 'file', 'accept': '.json,application/json', 'style': 'max-width:100%' });
+	const area = E('textarea', { 'rows': 5, 'style': 'display:block;width:100%;margin-top:1em;box-sizing:border-box', 'spellcheck': 'false',
+		'autocomplete': 'off', 'placeholder': _('Вставьте текст настроек Zarap') });
+	const error = E('p', { 'class': 'error', 'role': 'alert' });
+	// LuCI over HTTP has no Clipboard API. Native paste into the text area
+	// works there and when the browser denies clipboard access.
+	const paste = navigator.clipboard && navigator.clipboard.readText
+		? E('button', { 'class': 'btn', 'click': async function() {
+			try {
+				area.value = await navigator.clipboard.readText();
+				file.value = '';
+				error.textContent = '';
+			}
+			catch (failure) {
+				error.textContent = _('Вставьте текст вручную в поле выше.');
+				area.focus();
+			}
+		} }, _('Вставить из буфера')) : '';
+	const preview = E('button', {
+		'class': 'btn cbi-button-positive important',
+		'click': async function() {
+			preview.disabled = true;
+			error.textContent = '';
+			try {
+				const selected = file.files[0];
+				if (selected && selected.size > TRANSFER_LIMIT)
+					throw new Error(_('Максимальный размер файла — 1 МиБ.'));
+				const original = area.value;
+				const config = parseTransfer(selected ? await selected.text() : original);
+				const local = await L.resolveDefault(callStatus(config.clients.map(client => client.mac)), null);
+				if (!local || !local.ok || !Array.isArray(local.devices) || !Array.isArray(local.rules))
+					throw new Error(_('Не удалось получить устройства и правила роутера. Повторите попытку.'));
+				if (preview.isConnected && file.files[0] === selected && (selected || area.value === original))
+					previewTransfer(config, local);
+			}
+			catch (failure) {
+				error.textContent = failure.message;
+			}
+			finally {
+				preview.disabled = false;
+			}
+		}
+	}, _('Предпросмотр'));
+	file.addEventListener('change', function() { if (file.files.length) area.value = ''; });
+	area.addEventListener('input', function() { file.value = ''; });
+	ui.showModal(_('Импорт настроек'), [
+		E('p', {}, _('Выберите JSON-файл или вставьте текст. Используйте только настройки из доверенного источника.')),
+		file, area, error,
+		E('div', { 'style': ACTION_ROW }, [
+			E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Отмена')), paste, preview
+		])
+	]);
+}
+
+function transferSection() {
+	return E('div', { 'class': 'cbi-section' }, [
+		E('h3', {}, _('Перенос настроек')),
+		E('p', {}, _('Экспорт включает текущие настройки редактора, имена и MAC устройств из правил. IPv4 назначает принимающий роутер.')),
+		E('p', { 'class': 'alert-message warning' }, _('Файл и текст содержат полные ссылки VLESS без шифрования. Храните их как пароль.')),
+		E('div', { 'style': ACTION_ROW }, [
+			E('button', { 'class': 'btn cbi-button-action', 'click': function() {
+				const text = exportPolicy();
+				if (!text) return;
+				const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+				const link = E('a', { 'href': url, 'download': 'zarap.json' });
+				document.body.appendChild(link);
+				link.click();
+				link.remove();
+				window.setTimeout(function() { URL.revokeObjectURL(url); }, 30000);
+			} }, _('Скачать JSON')),
+			E('button', { 'class': 'btn cbi-button-action', 'click': function() {
+				const text = exportPolicy();
+				if (!text) return;
+				copyToClipboard(text).then(function() {
+					ui.addNotification(null, E('p', {}, _('Настройки скопированы в буфер обмена.')), 'info');
+				}, function() {
+					const area = E('textarea', { 'readonly': '', 'rows': 6, 'style': 'width:100%' });
+					area.value = text;
+					ui.showModal(_('Скопируйте настройки вручную'), [
+						area, E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Закрыть'))
+					]);
+					area.select();
+				});
+			} }, _('Скопировать настройки')),
+			E('button', { 'class': 'btn cbi-button-action', 'click': importDialog }, _('Импорт настроек'))
+		])
+	]);
+}
+
 function updateRow(name, data, owner, runtimeStatus) {
 	const title = name === 'luci-app-zarap' ? 'Zarap' : 'xray-core';
 	const installed = data.installed || _('не установлен');
@@ -1550,7 +1814,7 @@ function updateRow(name, data, owner, runtimeStatus) {
 return view.extend({
 	load: function() {
 		return Promise.all([
-			L.resolveDefault(callStatus(), {}),
+			L.resolveDefault(callStatus([]), {}),
 			L.resolveDefault(callUpdates(false), { components: {} }),
 			L.resolveDefault(callLogs(), { logs: '' })
 		]);
@@ -1852,6 +2116,7 @@ return view.extend({
 				])
 			]),
 			tabPane('maintenance', [
+				transferSection(),
 				E('div', { 'class': 'cbi-section' }, [
 					E('h3', {}, _('Компоненты и обновления')),
 					E('p', {}, _('Проверка выполняется одновременно для Zarap и xray-core через настроенные APK-репозитории.')),

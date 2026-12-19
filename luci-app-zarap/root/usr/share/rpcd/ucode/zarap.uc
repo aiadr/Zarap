@@ -309,7 +309,9 @@ function validate_clients(clients) {
 			return input_error('Для устройства ' + mac + ' нужен корректный статический IPv4-адрес');
 		if (seen_mac[mac] || seen_ip[ip])
 			return input_error('MAC- и IPv4-адреса выбранных устройств не должны повторяться');
-		if (length(name) > 63 || (name != '' && !match(name, /^[A-Za-z0-9А-Яа-яЁё_. -]+$/)))
+		// In the C locale ucode's POSIX character classes operate on bytes.
+		// Match complete UTF-8 sequences for А–я and Ёё, never loose bytes.
+		if (length(name) > 63 || !match(name, /^([A-Za-z0-9_. -]|\xd0[\x90-\xbf\x81]|\xd1[\x80-\x8f\x91])*$/))
 			return input_error('Имя устройства содержит недопустимые символы');
 
 		seen_mac[mac] = true;
@@ -1352,8 +1354,15 @@ function ipv4_in_lan(ip) {
 // exactly as it is, because Zarap does not own it.
 function resolve_static_leases(clients) {
 	let leases = static_leases(), dynamic = current_dhcp_leases(), result = [];
+	let held_by = {};
+	for (let mac, lease in dynamic)
+		held_by[lease.ip] = mac;
 	for (let client in clients) {
 		let existing = leases.by_mac[client.mac];
+		// An address suggested during import may have been leased since the preview.
+		let address = existing && !existing.managed ? existing.ip : client.ip;
+		if (held_by[address] && held_by[address] != client.mac)
+			return input_error('IPv4-адрес ' + address + ' уже выдан по DHCP устройству ' + held_by[address]);
 		if (existing && !existing.managed) {
 			push(result, {
 				mac: client.mac, ip: existing.ip,
@@ -2985,7 +2994,7 @@ function address_suggester() {
 // just a Wi-Fi client. Leases are therefore the base of the list — they know
 // about wired hosts — and hostapd only adds what leases cannot tell: whether a
 // station is associated right now, and on which radio.
-function device_list(rules, final) {
+function device_list(rules, final, include_macs) {
 	let devices = {}, leases = static_leases();
 	let dynamic_leases = current_dhcp_leases();
 	let guarded = guarded_macs(rules);
@@ -3002,6 +3011,7 @@ function device_list(rules, final) {
 				connected: false,
 				wireless: false,
 				has_static_lease: !!lease.ip,
+				foreign_lease: !!lease.ip && !lease.managed,
 				private_mac: is_private_mac(mac),
 				guarded: !!guarded[mac],
 				resolved_target: routing.target,
@@ -3023,6 +3033,13 @@ function device_list(rules, final) {
 	// or the rule would refer to something the page cannot show.
 	for (let mac in guarded)
 		record(mac);
+	// Imported devices need local suggestions even before their first DHCP
+	// request. Only the router's saved rules determine current protection.
+	for (let value in (include_macs || [])) {
+		let mac = normalize_mac(value);
+		if (mac && !is_private_mac(mac))
+			record(mac);
+	}
 
 	let ubus = connect();
 	if (ubus) {
@@ -3090,7 +3107,7 @@ function unmanaged_xray() {
 	return confdir != '' || length(conffiles) != 1 || conffiles[0] != CONFIG;
 }
 
-function status() {
+function status(include_macs) {
 	let uci = cursor();
 	uci.load('zarap');
 	let enabled = uci.get('zarap', 'main', 'enabled') == '1';
@@ -3215,7 +3232,7 @@ function status() {
 		rules: rules,
 		final: final,
 		capture: { interface: lan_device(), active: enabled && health.listener },
-		devices: device_list(rules, final)
+		devices: device_list(rules, final, include_macs)
 	};
 }
 
@@ -3440,7 +3457,10 @@ function update_component(name) {
 // here, so a type name like 'bool' declares a string argument and the real
 // boolean call is rejected with UBUS_STATUS_INVALID_ARGUMENT.
 const methods = {
-	status: { call: function() { return status(); } },
+	status: {
+		args: { include_macs: [] },
+		call: function(request) { return status(request.args?.include_macs); }
+	},
 	validate: {
 		args: { outbounds: [], rules: [], rulesets: [], ruleset_detour: '', ruleset_interval: '',
 			bootstrap_dns: '', resolve_all: true, tunnel_dns: '', clients: [], final: '' },

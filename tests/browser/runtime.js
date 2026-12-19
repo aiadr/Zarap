@@ -111,7 +111,13 @@ function clone(value) {
 }
 
 const handlers = {
-  status: () => Object.assign(clone(fixtures.status), window.__statusOverride || {}),
+  status: (macs = []) => {
+    const status = clone(Object.assign({}, fixtures.status, window.__statusOverride ?? {}));
+    for (const mac of macs)
+      if (!status.devices.some(item => item.mac === mac))
+        status.devices.push({ mac, ip: '', suggested_ip: window.__mockState.suggested });
+    return status;
+  },
   logs: () => ({ ok: true, logs: 'xray запущен\nUUID: [скрыто]\nReality key: [скрыто]' }),
   updates: refresh => (refresh && window.__mockState.updatesRpcStatus != null
     ? window.__mockState.updatesRpcStatus

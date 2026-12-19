@@ -25,7 +25,8 @@ describe('UCI on disk', { skip: !hasUci && 'no ucode UCI module' }, () => {
 		'conditional_rule', 'device_routing', 'xray_domains', 'rule_jsons', 'nft_set', 'nft_config',
 		'result_error', 'input_error', 'parse_resolver', 'parse_bootstrap', 'parse_tunnel_dns',
 		'validate_outbounds', 'validate_rulesets', 'validate_ruleset_detour', 'validate_ruleset_interval',
-		'validate_rules', 'valid_target', 'validate_clients', 'validate_request'
+		'is_private_mac', 'ipv4_number', 'ipv4_text', 'address_suggester', 'device_list',
+		'resolve_static_leases', 'validate_rules', 'valid_target', 'validate_clients', 'validate_request'
 	]);
 
 	function run(t, zarap, dhcp, script) {
@@ -37,7 +38,11 @@ describe('UCI on disk', { skip: !hasUci && 'no ucode UCI module' }, () => {
 		return runUcodeJson(ucode, `
 import { cursor as new_cursor } from 'uci';
 function cursor() { return new_cursor(${JSON.stringify(dir)}, ${JSON.stringify(join(dir, 'delta'))}); }
-function resolve_static_leases(clients) { return { ok:true, clients:clients }; }
+let dynamic = {};
+function current_dhcp_leases() { return dynamic; }
+function lan_ipv4() { return { address:'192.168.8.1', mask:24 }; }
+function ipv4_in_lan(ip) { return index(ip, '192.168.8.') == 0; }
+function connect() { return null; }
 function direct_networks() { return { v4:['192.168.1.0/24'], v6:['fe80::/10'] }; }
 ${backend}
 function apply(enabled, resolve_all, rules, sets, clients) {
@@ -229,6 +234,40 @@ printf('%J', [policy, original, off, saved_policy()]);`);
 		assert.deepEqual(saved.rulesets.map(r => r.tag), ['rs_2']);
 		assert.deepEqual(saved.legacy.lists, []);
 		assert.deepEqual(off.dns.server, ['8.8.8.8']);
+	});
+
+	test('import previews local leases, rejects a DHCP race and guards the imported MACs after reload', t => {
+		const result = run(t, 'config zarap main', `config dnsmasq dns
+config host local
+	option mac '00:11:22:33:44:55'
+	option ip '192.168.8.2'
+	option name existing`, `
+let macs = ['00:11:22:33:44:55', '10:20:30:40:50:60', 'FC:D2:02:D3:28:63'];
+dynamic[macs[1]] = { ip:'192.168.8.3', name:'old' };
+let preview = device_list([], 'direct', macs);
+let clients = map(preview, function(d) {
+	return { mac:d.mac, name:'Планшет', ip:d.ip || d.suggested_ip };
+});
+let checked = validate_clients(clients);
+if (!checked.ok) die(checked.error);
+dynamic['00:00:00:00:00:11'] = { ip:'192.168.8.4' };
+let stale = resolve_static_leases(checked.clients);
+delete dynamic['00:00:00:00:00:11'];
+let resolved = resolve_static_leases(checked.clients);
+if (!resolved.ok) die(resolved.error);
+apply(false, false, [{ clients:macs, target:'block' }], [], resolved.clients);
+let saved = saved_rules(), after = static_leases().by_mac;
+let guarded = map(keys(guarded_macs(saved)), function(mac) { return after[mac].ip; });
+printf('%J', { preview:preview, stale:stale, after:after, nft:nft_config(guarded, 'br-lan', false) });`);
+		assert.ok(result.preview.every(device => !device.guarded));
+		assert.equal(result.preview[0].foreign_lease, true);
+		assert.equal(result.preview[2].suggested_ip, '192.168.8.4');
+		assert.equal(result.stale.ok, false);
+		assert.match(result.stale.error, /DHCP/);
+		assert.equal(result.after['00:11:22:33:44:55'].name, 'existing');
+		assert.equal(result.after['10:20:30:40:50:60'].name, 'Планшет');
+		assert.equal(result.after['FC:D2:02:D3:28:63'].name, 'Планшет');
+		assert.match(result.nft, /elements = \{ 192\.168\.8\.2, 192\.168\.8\.3, 192\.168\.8\.4 \}/);
 	});
 
 	test('lost destinations block only named devices, keeping guards, reservations and priority across reloads', t => {
