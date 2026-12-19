@@ -849,7 +849,7 @@ test('a device with no lease is offered a free address when a rule names it', as
   const calls = await page.evaluate(() => window.__rpcCalls);
   const apply = applyArgs(calls.find(call => call.method === 'apply'));
   expect(apply.clients).toContainEqual({
-    mac: 'FC:D2:02:D3:28:63', name: 'Устройство FC:D2:02:D3:28:63', ip: '192.168.1.90'
+    mac: 'FC:D2:02:D3:28:63', name: '', ip: '192.168.1.90'
   });
 });
 
@@ -1130,4 +1130,225 @@ test('flags missing GeoIP attributes, preserves malformed labels and clears stal
   await rule.getByRole('button', { name: 'Куда…' }).click();
   await expect(page.locator('[data-source="rs_1"] [aria-label="Убрать telegram@cn"]')).not.toContainText('нет в файле');
   await expect(page.locator('[data-source="rs_2"] [aria-label="Убрать telegram@cn"]')).toContainText('нет в файле');
+});
+
+async function transferFile(page) {
+  await openMaintenance(page);
+  const event = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Скачать JSON' }).click();
+  const download = await event;
+  expect(download.suggestedFilename()).toBe('zarap.json');
+  const chunks = [];
+  for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function startImport(page) {
+  await openMaintenance(page);
+  await page.getByRole('button', { name: 'Импорт настроек' }).click();
+  return page.getByRole('dialog');
+}
+
+test('JSON transfer preserves names and guards across LANs, including absent devices and disabled Zarap', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__statusOverride = {
+      rules: [
+        { clients: ['00:11:22:33:44:55', '10:20:30:40:50:60'], target: 'out_2',
+          domains: ['.example.org'], ports: ['123:130'], network: 'udp',
+          ip_cidr: ['192.0.2.0/24'], rule_sets: ['rs_1:category-ads-all'] },
+        { clients: ['10:20:30:40:50:60'], target: 'block' },
+        { clients: [], domains: ['example.test'], target: 'direct' }
+      ], ruleset_interval: '', final: 'out_1'
+    };
+  });
+  await openZarap(page);
+  await page.locator('#zarap-bootstrap-dns').fill('udp://9.9.9.9');
+  await page.locator('#zarap-tunnel-dns').fill('tcp://1.1.1.1');
+  await page.locator('#zarap-resolve-all').check();
+  await page.locator('tr[data-mac="00:11:22:33:44:55"] input[data-field="name"]').fill('Экран');
+  const text = await transferFile(page);
+  const { config } = JSON.parse(text);
+  expect(config.clients).toEqual([
+    { mac: '00:11:22:33:44:55', name: 'Экран' }, { mac: '10:20:30:40:50:60', name: 'Планшет' }
+  ]);
+  expect(config.outbounds[1].link).toBe(savedLink('out_2'));
+  expect(config.rulesets[0]).not.toHaveProperty('categories');
+  expect(text).not.toContain('192.168.1.');
+  expect(config).not.toHaveProperty('enabled');
+  await page.evaluate(() => {
+    window.__statusOverride = {
+      enabled: false, devices: [{ mac: '00:11:22:33:44:55', name: 'Local', ip: '192.168.8.43' }],
+      rules: [], outbounds: [], rulesets: [], ruleset_detour: 'direct'
+    };
+    document.querySelector('#zarap-enabled').checked = false;
+    window.__mockState.suggested = '192.168.8.9';
+  });
+  const modal = await startImport(page);
+  await modal.locator('input[type=file]').setInputFiles({
+    name: 'zarap.json', mimeType: 'application/json', buffer: Buffer.from(text)
+  });
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await expect(modal).toContainText('Экран · 00:11:22:33:44:55 → 192.168.8.43');
+  await expect(modal).toContainText('Планшет · 10:20:30:40:50:60 → 192.168.8.9');
+  await modal.getByText('Загрузить в редактор').click();
+  await expect(page.locator('#zarap-tab-setup')).toBeVisible();
+  await expect(page.locator('#zarap-enabled')).not.toBeChecked();
+  await expect(page.locator('tr[data-mac="10:20:30:40:50:60"]')).toContainText('kill switch после применения');
+  expect(await page.evaluate(() => window.__rpcCalls.filter(c => !['status', 'updates', 'logs'].includes(c.method)))).toEqual([]);
+  await page.getByRole('button', { name: 'Сохранить и применить' }).click();
+  const apply = applyArgs(await page.evaluate(() => window.__rpcCalls.find(c => c.method === 'apply')));
+  expect(apply).toEqual({ ...config, enabled: false, clients: [
+    { ...config.clients[0], ip: '192.168.8.43' }, { ...config.clients[1], ip: '192.168.8.9' }
+  ] });
+});
+
+test('clipboard matches JSON, requires confirmation for lost protection and preserves foreign reservations', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: {
+      writeText: async text => { window.copied = text; }, readText: async () => window.copied
+    } });
+  });
+  await openZarap(page);
+  const text = await transferFile(page);
+  await page.getByRole('button', { name: 'Скопировать настройки' }).click();
+  expect(await page.evaluate(() => window.copied)).toBe(text);
+  await page.evaluate(() => {
+    window.__statusOverride = {
+      rules: [{ clients: ['FC:D2:02:D3:28:63'], target: 'block' }],
+      devices: [
+        { mac: '00:11:22:33:44:55', name: 'TV (Room №1)', ip: '10.0.0.55', foreign_lease: true },
+        { mac: 'FC:D2:02:D3:28:63', name: 'Телефон', ip: '10.0.0.2' }
+      ]
+    };
+  });
+  const modal = await startImport(page);
+  await modal.getByText('Вставить из буфера').click();
+  await expect(modal.locator('textarea')).toHaveValue(text);
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await expect(modal).toContainText('Телефон · FC:D2:02:D3:28:63');
+  await expect(modal).toContainText('TV (Room №1) · 00:11:22:33:44:55 → 10.0.0.55');
+  await expect(modal).toContainText('укажите IPv4 вручную');
+  const load = modal.getByText('Загрузить в редактор');
+  await expect(load).toBeDisabled();
+  await modal.getByRole('checkbox').check();
+  await load.click();
+  const foreign = page.locator('tr[data-mac="00:11:22:33:44:55"]');
+  await expect(foreign.locator('input[data-field="ip"]')).not.toBeEditable();
+  await expect(foreign.locator('input[data-field="name"]')).not.toBeEditable();
+  await expect(foreign).toContainText('заданы вне Zarap');
+  await page.getByText('Устройства…', { exact: true }).first().click();
+  const check = modal.locator('input[data-mac="00:11:22:33:44:55"]');
+  await check.uncheck();
+  await check.check();
+  await expect(check.locator('xpath=ancestor::tr').locator('input[data-field="name"]')).not.toBeEditable();
+  await modal.getByText('Отмена', { exact: true }).click();
+  await page.getByRole('button', { name: 'Сохранить и применить' }).click();
+  expect(await page.evaluate(() => window.__rpcCalls.some(c => c.method === 'apply'))).toBe(false);
+  await page.locator('tr[data-mac="10:20:30:40:50:60"] input[data-field="ip"]').fill('10.0.0.9');
+  await page.getByRole('button', { name: 'Сохранить и применить' }).click();
+  const apply = applyArgs(await page.evaluate(() => window.__rpcCalls.find(c => c.method === 'apply')));
+  expect(apply.clients).toEqual([
+    { mac: '00:11:22:33:44:55', name: 'TV (Room №1)', ip: '10.0.0.55' },
+    { mac: '10:20:30:40:50:60', name: 'Планшет', ip: '10.0.0.9' }
+  ]);
+});
+
+test('rejects malformed, incomplete or inconsistent transfers before RPC and leaves editor intact on cancel', async ({ page }) => {
+  await openZarap(page);
+  const text = await transferFile(page);
+  const modal = await startImport(page);
+  const calls = await page.evaluate(() => window.__rpcCalls.length);
+  for (const change of [
+    doc => { doc.version++; },
+    doc => { delete doc.config.rules[0].clients; },
+    doc => { doc.config.rules[0].clients = []; doc.config.rules[0].domains = ['local.test']; },
+    doc => { doc.config.clients.pop(); },
+    doc => { doc.config.clients[0].mac = doc.config.rules[0].clients[0] = '02:22:33:44:55:66'; },
+    doc => { doc.config.rules[0].target = 'out_99'; },
+    doc => { doc.config.rules[0].rule_sets = ['rs_2:test']; },
+    doc => { doc.config.clients[0].ip = '192.168.1.10'; },
+    doc => { doc.config.outbounds[0].label = 'bad\nlabel'; },
+    doc => { doc.config.rulesets[0].url = 'https://example.org/file.SRS?test'; },
+    doc => { doc.config.rules[0].domains = ['Example.org', 'example.org']; },
+    doc => { doc.config.rules[0].ports = ['443', '0443']; },
+    doc => { doc.config.rules[0].ip_cidr = ['10.0.0.1', '10.0.0.1/32']; },
+    doc => { doc.config.rules[0].rule_sets = ['rs_1:test', 'rs_1:test']; }
+  ]) {
+    const doc = JSON.parse(text);
+    change(doc);
+    await modal.locator('textarea').fill(JSON.stringify(doc));
+    await modal.getByText('Предпросмотр', { exact: true }).click();
+    await expect(modal.getByRole('alert')).not.toBeEmpty();
+  }
+  await modal.locator('textarea').fill('vless://secret');
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await expect(modal.getByRole('alert')).toContainText('JSON');
+  await expect(modal.getByRole('alert')).not.toContainText('secret');
+  expect(await page.evaluate(() => window.__rpcCalls.length)).toBe(calls);
+  const doc = JSON.parse(text);
+  doc.config.clients[0].name = 'Изменено';
+  await modal.locator('textarea').fill(JSON.stringify(doc));
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await expect(modal).toContainText('Изменено');
+  await modal.getByText('Отмена').click();
+  expect(await transferFile(page)).toBe(text);
+});
+
+test('plain HTTP allows manual copy and paste without Clipboard API or automatic apply', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined });
+    document.execCommand = () => false;
+  });
+  await openZarap(page);
+  const text = await transferFile(page);
+  await page.getByText('Скопировать настройки').click();
+  const modal = page.getByRole('dialog');
+  await expect(modal.locator('textarea')).toHaveValue(text);
+  await modal.getByText('Закрыть').click();
+  await startImport(page);
+  await expect(modal.getByText('Вставить из буфера')).toHaveCount(0);
+  await modal.locator('textarea').fill(text);
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await modal.getByText('Загрузить в редактор').click();
+  expect(await transferFile(page)).toBe(text);
+  expect(await page.evaluate(() => window.__rpcCalls.some(c => c.method === 'apply'))).toBe(false);
+});
+
+test('names with angle brackets remain literal text through import and export', async ({ page }) => {
+  await openZarap(page);
+  const doc = JSON.parse(await transferFile(page));
+  doc.config.outbounds[0].label = 'VPN <img src=x>';
+  doc.config.rulesets[0].label = 'Список <b>1</b>';
+  doc.config.rules[0].rule_sets = ['rs_1:test'];
+  doc.config.clients[0].name = 'TV <i>2</i>';
+  const modal = await startImport(page);
+  await modal.locator('textarea').fill(JSON.stringify(doc));
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await expect(modal).toContainText('TV <i>2</i>');
+  await modal.getByText('Загрузить в редактор').click();
+  await expect(page.locator('#zarap-outbounds-body')).toContainText('VPN <img src=x>');
+  await expect(page.locator('#zarap-rules-body')).toContainText('Список <b>1</b>');
+  await expect(page.locator('#zarap-rules-body')).toContainText('TV <i>2</i>');
+  await expect(page.locator('#app img, #app b, #app i')).toHaveCount(0);
+  expect(JSON.parse(await transferFile(page))).toEqual(doc);
+});
+
+test('export calls out a pending VLESS link and an empty device list has no disabled warning', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__statusOverride = { enabled: false, rules: [{ clients: [], domains: ['example.org'], target: 'block' }] };
+  });
+  await openZarap(page);
+  const link = page.locator('#zarap-link');
+  await link.fill(validLink);
+  await openMaintenance(page);
+  await page.getByText('Скопировать настройки').click();
+  await expect(page.getByText(/Ссылка вставлена/)).toBeVisible();
+  await expect(link).toBeFocused();
+  await link.fill('');
+  const text = await transferFile(page);
+  const modal = await startImport(page);
+  await modal.locator('textarea').fill(text);
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await expect(modal).toContainText('устройств с kill switch — 0');
+  await expect(modal).not.toContainText('Zarap выключен');
 });
