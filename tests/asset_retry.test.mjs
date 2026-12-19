@@ -53,7 +53,6 @@ function validate_candidate() {
 }
 let rollbacks = 0;
 function prepare_uci_candidate() { return { ok:stage != 3, kind:'prepare_failed' }; }
-function legacy_zarap_sing_box() { return false; }
 function activate_uci_candidate() { return stage != 4; }
 function sync_live_sets() { return { ok:true }; }
 function live_clients_match() { return true; }
@@ -84,7 +83,7 @@ printf('%J', [states, attempts, rollbacks]);`;
 	assert.equal(existsSync(join(dir, '.two.dat.tmp')), false);
 });
 
-test('refresh rejects legacy bootstrap DNS before starting a domain proxy and restores the cache', { skip: !hasFs }, t => {
+test('refresh rejects unsupported bootstrap DNS before starting a domain proxy and restores the cache', { skip: !hasFs }, t => {
 	const dir = mkdtempSync(join(tmpdir(), 'zarap-refresh-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	writeFileSync(join(dir, 'saved.dat'), 'saved');
@@ -97,7 +96,8 @@ test('refresh rejects legacy bootstrap DNS before starting a domain proxy and re
 import { access, chmod, mkdir, rename, stat, unlink, lsdir } from 'fs';
 const PREVIEW_DIR = ${JSON.stringify(dir)} + '/preview', ASSETS_DIR = ${JSON.stringify(dir)}, ASSETS_BACKUP_DIR = ASSETS_DIR + '/backup';
 ${liftConstants(backend, ['const BOOTSTRAP_DEFAULT', 'const BOOTSTRAP_SCHEMES'])}
-function saved_policy() { return { legacy:{ lists:[] }, rulesets:[{tag:'rs_1'}] }; }
+function saved_rulesets() { return [{tag:'rs_1'}]; }
+function saved_rules() { return []; }
 function ruleset_plan() { return { assets:[{file:'saved.dat', url:'https://example.test/saved.dat'}] }; }
 function cursor() { return { load:function() {}, get:function() { return '0'; } }; }
 function saved_outbounds() { return [{tag:'out_1', server:'example.test'}]; }
@@ -144,9 +144,7 @@ function capture(cmd) {
 	return { output:'/dev/ubi0_2 45056 20480 ' + free + ' 45% /overlay' };
 }
 function saved_rulesets() { return saved; }
-function saved_policy() {
-	return { legacy:{ lists:[] }, rulesets:saved, rules:[{ rule_sets:['rs_1:missing'] }] };
-}
+function saved_rules() { return [{ rule_sets:['rs_1:missing'] }]; }
 function cursor() { return { load:function() {}, get:function() { return '0'; } }; }
 function saved_outbounds() { return []; }
 function saved_ruleset_detour() { return 'direct'; }
@@ -194,14 +192,11 @@ for (let data in ['corrupt', '']) {
 	push(recovery, [preview.ok, unchanged, copy.ok, verify_categories(plan).ok, downloads]);
 	cleanup_stale_assets(plan.assets);
 }
-saved = [{ url:source.url, kind:'geosite', legacy:true }];
-let legacy = inspect_ruleset(source);
-let legacy_count = downloads;
-saved = [source];
+let cached = inspect_ruleset(source);
 free = 512;
 let full = refresh_rulesets();
 printf('%J', {info, again, before, applied, checked, after, retried, failed, downloads, old,
-	recovery, legacy, legacy_count, limits, full, retained:verify_categories(plan).ok,
+	recovery, cached, limits, full, retained:verify_categories(plan).ok,
 	geoip:dat_index(ROOT + '/ips','geoip'), wrong:dat_index(ROOT + '/ips','geosite'),
 	truncated:dat_index(ROOT + '/cut','geosite'), malformed:dat_index(ROOT + '/bad','geosite')});`);
 	assert.deepEqual(result.info, { ok: true, categories: ['openai', 'youtube'], size: domains.length });
@@ -213,10 +208,9 @@ printf('%J', {info, again, before, applied, checked, after, retried, failed, dow
 	assert.deepEqual(result.retried, [true, 1, false]);
 	assert.match(result.failed.error, /rs_1:missing/);
 	assert.deepEqual(result.recovery, [[true, true, true, true, 3], [true, true, true, true, 4]]);
-	assert.equal(result.legacy.ok, true);
-	assert.equal(result.legacy_count, 5);
-	assert.equal(result.downloads, 5);
-	assert.deepEqual(result.limits, [32, 15, 32, 32, 32].map(n => n * 1024 * 1024));
+	assert.deepEqual(result.cached, result.info);
+	assert.equal(result.downloads, 4);
+	assert.deepEqual(result.limits, [32, 15, 32, 32].map(n => n * 1024 * 1024));
 	assert.match(result.full.error, /Недостаточно места/);
 	assert.equal(result.retained, true);
 	assert.equal(result.old, 'previous');

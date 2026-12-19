@@ -19,9 +19,9 @@ describe('UCI on disk', { skip: !hasUci && 'no ucode UCI module' }, () => {
 	]) + '\n' + liftMany(source, [
 		'normalize_mac', 'valid_ipv4', 'normalize_domain', 'normalize_cidr', 'normalize_port',
 		'valid_ruleset_tag', 'dns_routes', 'dns_domain_tags', 'dnsmasq_section',
-		'dnsmasq_take_over', 'dnsmasq_hand_back', 'dns_forward_entries', 'uci_dns_rules',
-		'configure_dnsmasq', 'configure_uci', 'uci_list', 'saved_rules', 'saved_rulesets',
-		'guarded_macs', 'saved_policy', 'saved_bootstrap', 'saved_tunnel_dns', 'static_leases',
+		'dnsmasq_take_over', 'dnsmasq_hand_back', 'dns_forward_entries', 'uci_list',
+		'configure_dnsmasq', 'configure_uci', 'saved_rules', 'saved_rulesets',
+		'guarded_macs', 'saved_bootstrap', 'saved_tunnel_dns', 'static_leases',
 		'conditional_rule', 'device_routing', 'xray_domains', 'rule_jsons', 'nft_set', 'nft_config',
 		'result_error', 'input_error', 'parse_resolver', 'parse_bootstrap', 'parse_tunnel_dns',
 		'validate_outbounds', 'validate_rulesets', 'validate_ruleset_detour', 'validate_ruleset_interval',
@@ -57,11 +57,11 @@ function apply(enabled, resolve_all, rules, sets, clients) {
 ${script}`);
 	}
 
-	test('repeated applies preserve absent IPv6 settings, explicit values and older snapshots', t => {
+	test('repeated applies preserve absent IPv6 settings, explicit values and existing snapshots', t => {
 		for (const [main, lan, saved] of [
 			['', '', {}],
 			['', 'option ra server\noption dhcpv6 disabled', { saved_ra: 'server', saved_dhcpv6: 'disabled' }],
-			['option saved_ndp relay', 'option ndp disabled\noption ra disabled\noption dhcpv6 disabled', { saved_ndp: 'relay' }]
+			['option ipv6_taken 1\noption saved_ndp relay', 'option ndp disabled\noption ra disabled\noption dhcpv6 disabled', { saved_ndp: 'relay' }]
 		]) {
 			const snapshots = run(t, 'config zarap main\n' + main, 'config dnsmasq dns\nconfig dhcp lan\n' + lan, `
 let on = apply(true, false, [], []);
@@ -77,20 +77,18 @@ printf('%J', [on, off]);`);
 		}
 	});
 
-	test('legacy DNS can be retained during disable but is never used to start Xray', t => {
+	test('validates both DNS settings even when saving a disabled configuration', t => {
 		const result = run(t, `config zarap main
 	option bootstrap_dns 'tls://192.0.2.1#resolver.test'
 	option tunnel_dns 'https://192.0.2.2#resolver.test'`, 'config dnsmasq dns', `
 let args = { bootstrap_dns:saved_bootstrap(), tunnel_dns:saved_tunnel_dns(), resolve_all:true };
 let off = validate_request(args, false);
 let on = validate_request(args, true);
-args.bootstrap_dns = 'tls://192.0.2.3';
+args.bootstrap_dns = 'udp://192.0.2.3';
 printf('%J', [off, on, validate_request(args, false)]);`);
-		assert.equal(result[0].ok, true);
-		assert.equal(result[0].bootstrap_dns, 'tls://192.0.2.1#resolver.test');
-		assert.equal(result[0].legacy_dns, true);
+		assert.match(result[0].error, /DoT/);
 		assert.match(result[1].error, /DoT/);
-		assert.equal(result[2].ok, false);
+		assert.match(result[2].error, /#имя/);
 	});
 
 	test('two applies and disable restore previously absent keys across fresh cursors', t => {
@@ -109,10 +107,11 @@ printf('%J', [first, again, off]);`);
 			assert.equal(off.dns[key], undefined);
 	});
 
-	test('recovers a pre-marker takeover without saving the local listener as upstream', t => {
+	test('reuses the marked DNS snapshot across reloads', t => {
 		const result = run(t, `config zarap main
 	option enabled 1
 	option resolve_all 1
+	option dns_taken 1
 	option saved_dns_cachesize 500`, `config dnsmasq dns
 	list server '127.0.0.1#5353'
 	option noresolv 1
@@ -137,28 +136,23 @@ printf('%J', apply(true, false, [{ target:'out_1', domains:['one.test'] }], []))
 		assert.equal(result.dns.cachesize, '500');
 	});
 
-	test('migrates shared DAT categories without changing order, targets or client guards and is idempotent', t => {
+	test('round-trips shared DAT categories without changing order, targets or client guards', t => {
 		const [policy, saved, disk] = run(t, `config zarap main
 config ruleset rs_4
 	option label 'Domains'
 	option kind geosite
 	option url 'https://example.test/site.dat'
-	option category YouTube
-config ruleset rs_5
-	option kind geosite
-	option url 'https://example.test/site.dat'
-	option category openai
 config rule
 	list client '10:20:30:40:50:60'
-	list rule_set rs_5
-	list rule_set rs_4
+	list rule_set 'rs_4:openai'
+	list rule_set 'rs_4:youtube'
 	option target block
 config rule
-	list rule_set rs_4
+	list rule_set 'rs_4:youtube'
 	option target direct`, 'config dnsmasq dns', `
-let policy = saved_policy();
+let policy = { rules:saved_rules(), rulesets:saved_rulesets() };
 apply(false, false, policy.rules, policy.rulesets);
-printf('%J', [policy, saved_policy(), cursor().get_all('zarap', 'rs_4')]);`);
+printf('%J', [policy, { rules:saved_rules(), rulesets:saved_rulesets() }, cursor().get_all('zarap', 'rs_4')]);`);
 		assert.deepEqual(policy.rulesets, [
 			{ tag: 'rs_4', label: 'Domains', kind: 'geosite', url: 'https://example.test/site.dat' }
 		]);
@@ -168,72 +162,6 @@ printf('%J', [policy, saved_policy(), cursor().get_all('zarap', 'rs_4')]);`);
 		assert.deepEqual(policy.rules[0].clients, ['10:20:30:40:50:60']);
 		assert.deepEqual(saved, policy);
 		assert.equal('category' in disk, false);
-	});
-
-	test('lists legacy tags in UCI order in the migration warning', t => {
-		const result = run(t, `config zarap main
-config ruleset rs_2
-	option url 'https://example.test/two.srs'
-config ruleset rs_10
-	option url 'https://example.test/ten.srs'`, 'config dnsmasq dns',
-			"printf('%J', saved_policy().legacy.lists);");
-		assert.deepEqual(result, ['rs_2', 'rs_10']);
-	});
-
-	test('keeps remaining destinations and order, drops empty LAN rules, and leaves disk intact until apply', t => {
-		const result = run(t, `config zarap main
-config ruleset rs_1
-	option url 'https://example.test/one.SRS?rev=1'
-config ruleset rs_2
-	option url 'https://example.test/two.dat'
-	option kind geosite
-	option category youtube
-config ruleset rs_3
-	option url 'https://example.test/download'
-	option update_interval 1d
-config rule
-	list rule_set rs_1
-	list rule_set rs_2
-	list port '443'
-	option network tcp
-	option target out_1
-config rule
-	list rule_set rs_2
-	option target block
-config rule
-	list rule_set rs_3
-	list port '80'
-	option network tcp
-	option target block
-config rule
-	list rule_set rs_3
-	list domain one.test
-	option target out_1
-config rule
-	list rule_set rs_1
-	list rule_set rs_3
-	list ip_cidr '192.0.2.0/24'
-	option target direct
-config rule
-	list domain keep.test
-	option target direct`, `config dnsmasq dns
-	list server '/one.test/127.0.0.1#5353'
-	list server '8.8.8.8'`, `
-let policy = saved_policy();
-let original = saved_rules();
-let off = apply(false, false, policy.rules, policy.rulesets);
-printf('%J', [policy, original, off, saved_policy()]);`);
-		const [policy, original, off, saved] = result;
-		assert.equal(original.length, 6);
-		assert.deepEqual(original[0].rule_sets, ['rs_1', 'rs_2']);
-		assert.deepEqual(policy.legacy, { lists: ['rs_1', 'rs_3'], trimmed: [1, 3, 4], blocked: [], dropped: 1 });
-		assert.deepEqual(saved.rules, [
-			{ ...original[0], rule_sets: ['rs_2:youtube'] }, { ...original[1], rule_sets: ['rs_2:youtube'] },
-			{ ...original[3], rule_sets: [] }, { ...original[4], rule_sets: [] }, original[5]
-		]);
-		assert.deepEqual(saved.rulesets.map(r => r.tag), ['rs_2']);
-		assert.deepEqual(saved.legacy.lists, []);
-		assert.deepEqual(off.dns.server, ['8.8.8.8']);
 	});
 
 	test('managed names allow Russian UTF-8 and enforce the byte limit regardless of a supplied ownership flag', t => {
@@ -282,20 +210,15 @@ printf('%J', { preview:preview, stale:stale, after:after, nft:nft_config(guarded
 		assert.match(result.nft, /elements = \{ 192\.168\.8\.2, 192\.168\.8\.3, 192\.168\.8\.4 \}/);
 	});
 
-	test('lost destinations block only named devices, keeping guards, reservations and priority across reloads', t => {
+	test('blocked devices keep their guards, leases and priority across reloads', t => {
 		const result = run(t, `config zarap main
-config ruleset rs_1
-	option url 'https://example.test/one.srs'
 config rule
 	list domain keep.test
 	option target direct
 config rule
 	list client '00:11:22:33:44:55'
 	list client '10:20:30:40:50:60'
-	list rule_set rs_1
-	list port 443
-	option network udp
-	option target out_1
+	option target block
 config rule
 	list port 80
 	option target direct`, `config dnsmasq dns
@@ -308,30 +231,28 @@ config host foreign
 	option mac '10:20:30:40:50:60'
 	option ip '192.168.1.61'
 	option name tablet`, `
-let before = static_leases().by_mac, policy = saved_policy(), clients = [], ips = {};
-for (let mac in guarded_macs(policy.rules)) {
+let before = static_leases().by_mac, rules = saved_rules(), clients = [], ips = {};
+for (let mac in guarded_macs(rules)) {
 	let lease = before[mac];
 	ips[mac] = lease.ip;
 	push(clients, { mac:mac, ip:lease.ip, name:lease.name, section:lease.section, foreign_lease:!lease.managed });
 }
-apply(true, false, policy.rules, policy.rulesets, clients);
-let saved = saved_policy();
-apply(false, false, saved.rules, saved.rulesets, clients);
+apply(true, false, rules, [], clients);
+let saved = saved_rules();
+apply(false, false, saved, [], clients);
 let guarded = keys(guarded_macs(saved_rules())), after = static_leases().by_mac;
 printf('%J', {
-	legacy: policy.legacy, saved:saved, off:saved_policy(), before:before, after:after,
-	guarded:guarded, route:device_routing(clients[0].mac, saved.rules, 'direct'),
+	saved:saved, off:saved_rules(), before:before, after:after,
+	guarded:guarded, route:device_routing(clients[0].mac, saved, 'direct'),
 	nft:nft_config(map(guarded, function(mac) { return after[mac].ip; }), 'br-lan', false),
-	xray:rule_jsons(saved.rules[1], ips, {}, null)
+	xray:rule_jsons(saved[1], ips, {}, null)
 });`);
 		const macs = ['00:11:22:33:44:55', '10:20:30:40:50:60'];
-		assert.deepEqual(result.legacy, { lists: ['rs_1'], trimmed: [], blocked: [2], dropped: 0 });
 		assert.deepEqual(result.guarded, macs);
 		assert.match(result.nft, /set zarap_guarded_v4 \{\s+type ipv4_addr\s+elements = \{ 192\.168\.1\.50, 192\.168\.1\.61 \}/);
 		assert.match(result.nft, /ip saddr @zarap_guarded_v4 reject/);
 		assert.deepEqual(result.after, result.before);
 		assert.deepEqual(result.off, result.saved);
-		assert.deepEqual(result.saved.rulesets, []);
 		assert.deepEqual(result.route, { target: 'block', partial: [1] });
 		assert.deepEqual(result.xray, [{
 			type: 'field', inboundTag: ['zarap-tproxy'], source: ['192.168.1.50/32', '192.168.1.61/32'], outboundTag: 'block'

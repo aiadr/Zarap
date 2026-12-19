@@ -6,10 +6,9 @@ const ucode = findUcode();
 
 describe('resource_conflict', { skip: !ucode && 'no ucode interpreter available' }, () => {
 	const source = readBackend();
-	const body = liftMany(source, ['result_error', 'legacy_zarap_sing_box', 'resource_conflict']);
+	const body = liftMany(source, ['result_error', 'resource_conflict']);
 
-	function runConflict(ruleset, { listeners = '', legacySingBox = null } = {}) {
-		const uciValues = legacySingBox || {};
+	function runConflict(ruleset, listeners = '') {
 		const stubs = `
 function capture(command) {
 	if (index(command, 'ss -H') >= 0)
@@ -23,13 +22,6 @@ function capture(command) {
 	return { code: 0, output: '' };
 }
 function saved_outbounds() { return [{ server: 'proxy.example.test' }]; }
-function cursor() {
-	let data = ${JSON.stringify(uciValues)};
-	return {
-		load: function() {},
-		get: function(pkg, sec, opt) { return data[pkg + '.' + sec + '.' + opt]; }
-	};
-}
 `;
 		return runUcodeJson(ucode, `${stubs}\n${body}\nprintf('%J', resource_conflict());\n`);
 	}
@@ -51,26 +43,15 @@ function cursor() {
 		assert.ok(!clean.includes('mark set 0x5a52 '));
 	});
 
-	test('legacy Zarap sing-box on port 7893 is recognized for migration', () => {
-		const result = runConflict(readFixture('nft-ruleset-clean.txt'), {
-			listeners: 'tcp LISTEN 0 0 0.0.0.0:7893 users:(("sing-box",pid=1,fd=7))',
-			legacySingBox: {
-				'sing-box.main.conffile': '/etc/zarap/sing-box.json',
-				'sing-box.main.enabled': '1'
-			}
-		});
-		assert.equal(result.ok, true, result.error);
-	});
-
-	test('a foreign sing-box (e.g. Podkop) on port 7893 is still refused', () => {
-		const result = runConflict(readFixture('nft-ruleset-clean.txt'), {
-			listeners: 'tcp LISTEN 0 0 0.0.0.0:7893 users:(("sing-box",pid=2,fd=7))',
-			legacySingBox: {
-				'sing-box.main.conffile': '/etc/sing-box/config.json',
-				'sing-box.main.enabled': '1'
-			}
-		});
-		assert.equal(result.ok, false);
-		assert.match(result.error, /7893/);
+	test('checks every listener on the capture port', () => {
+		const rules = readFixture('nft-ruleset-clean.txt');
+		const xray = 'tcp LISTEN 0 0 0.0.0.0:7893 users:(("xray",pid=1,fd=7))';
+		const other = 'udp UNCONN 0 0 0.0.0.0:7893 users:(("proxy",pid=2,fd=8))';
+		assert.equal(runConflict(rules, xray).ok, true);
+		for (const listeners of [other, xray + '\n' + other]) {
+			const result = runConflict(rules, listeners);
+			assert.equal(result.ok, false);
+			assert.match(result.error, /7893/);
+		}
 	});
 });
