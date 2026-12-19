@@ -35,41 +35,19 @@ function applyArgs(call) {
   return Object.fromEntries(APPLY_ARGS.map((name, index) => [name, call.args[index]]));
 }
 
-test('opens the form with incomplete migration metadata', async ({ page }) => {
-  await page.addInitScript(() => {
-    window.__statusOverride = { legacy_srs: {} };
-  });
-  await openZarap(page);
-  await expect(page.locator('#zarap-migration')).toHaveCount(0);
-});
-
-test('marks migrated rules and sends the blocked device with its original lease', async ({ page }) => {
+test('keeps the original lease when moving a blocked device rule', async ({ page }) => {
   await page.addInitScript(() => {
     window.__statusOverride = {
-      legacy_srs: { lists: ['rs_7'], trimmed: [1], blocked: [2, 99], dropped: 1 },
       rules: [
         { clients: [], domains: ['keep.test'], target: 'out_1' },
         { clients: ['10:20:30:40:50:60'], target: 'block' }
-      ],
-      bootstrap_dns: 'tls://192.0.2.1#resolver.test'
+      ]
     };
   });
   await openZarap(page);
-  const warning = page.locator('#zarap-migration');
-  await expect(warning).toContainText('rs_7');
-  await expect(warning).toContainText('10:20:30:40:50:60');
-  await expect(warning).toContainText('Kill switch');
-  await expect(warning).toContainText('может пойти напрямую');
-  await expect(warning).toContainText('Исключено правил');
-  await expect(warning).toContainText('tls://');
-  await expect(page.locator('#zarap-bootstrap-dns')).toHaveValue('tls://192.0.2.1#resolver.test');
   const rows = page.locator('#zarap-rules-body tr');
-  await expect(rows.nth(0)).toContainText('Удалены ссылки на .srs');
-  await expect(rows.nth(1)).toContainText('Блокировка вместо .srs');
   await expect(page.locator('tr[data-mac="10:20:30:40:50:60"]')).toContainText('kill switch');
   await rows.nth(1).getByRole('button', { name: '↑' }).click();
-  await expect(rows.nth(0)).toContainText('Блокировка вместо .srs');
-  await page.locator('#zarap-bootstrap-dns').fill('https://1.1.1.1/dns-query');
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   const apply = applyArgs(await page.evaluate(() => window.__rpcCalls.find(call => call.method === 'apply')));
   expect(apply.clients).toEqual([{ mac: '10:20:30:40:50:60', name: 'Планшет', ip: '192.168.1.61' }]);
@@ -439,15 +417,15 @@ test('refuses a domain that is not one, in the words the router would use', asyn
   expect(calls.some(call => call.method === 'apply')).toBe(false);
 });
 
-test('rejects sing-box lists on add and ignores extensions inside the query', async ({ page }) => {
+test('requires HTTPS and accepts a DAT endpoint without a file extension', async ({ page }) => {
   await openZarap(page);
   const url = page.locator('#zarap-ruleset-url');
-  await url.fill('https://example.org/old.SRS?rev=1');
+  await url.fill('http://example.org/geo.dat');
   await page.locator('#zarap-add-ruleset').click();
-  await expect(page.locator('#notifications .error')).toContainText('Выберите файл .dat');
+  await expect(page.locator('#notifications .error')).toContainText('https://');
   await expect(url).toBeFocused();
   await expect(page.locator('tr[data-ruleset="rs_2"]')).toHaveCount(0);
-  await url.fill('https://example.org/new.dat?from=old.srs');
+  await url.fill('https://example.org/download?rev=1');
   await page.locator('#zarap-add-ruleset').click();
   await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('geosite · 4 КиБ');
 });
@@ -1268,7 +1246,7 @@ test('rejects malformed, incomplete or inconsistent transfers before RPC and lea
     doc => { doc.config.rules[0].rule_sets = ['rs_2:test']; },
     doc => { doc.config.clients[0].ip = '192.168.1.10'; },
     doc => { doc.config.outbounds[0].label = 'bad\nlabel'; },
-    doc => { doc.config.rulesets[0].url = 'https://example.org/file.SRS?test'; },
+    doc => { doc.config.rulesets[0].url = 'http://example.org/geo.dat'; },
     doc => { doc.config.rules[0].domains = ['Example.org', 'example.org']; },
     doc => { doc.config.rules[0].ports = ['443', '0443']; },
     doc => { doc.config.rules[0].ip_cidr = ['10.0.0.1', '10.0.0.1/32']; },

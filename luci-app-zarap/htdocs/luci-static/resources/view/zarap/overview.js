@@ -97,7 +97,6 @@ const state = {
 	enabled: false,
 	outbounds: [],
 	rules: [],
-	migrationLabels: new Map(),
 	rulesets: [],
 	catalog: new Map(),
 	hasAppliedSources: false,
@@ -172,15 +171,6 @@ function loadPolicy(status, pending) {
 			target: rule.target
 		};
 	});
-	// Привязка к объекту переживает перестановку строк и не попадает в RPC.
-	state.migrationLabels.clear();
-	const legacy = status.legacy_srs || {};
-	for (const number of legacy.trimmed || [])
-		if (state.rules[number - 1])
-			state.migrationLabels.set(state.rules[number - 1], _('Удалены ссылки на .srs'));
-	for (const number of legacy.blocked || [])
-		if (state.rules[number - 1])
-			state.migrationLabels.set(state.rules[number - 1], _('Блокировка вместо .srs'));
 	// apply переписывает секции целиком, поэтому список уезжает обратно вместе
 	// со всем остальным — и потерянный здесь набор был бы удалён с роутера.
 	state.rulesets = (status.rulesets || []).map(function(ruleset) {
@@ -1088,8 +1078,6 @@ function ruleRow(rule, index, owner) {
 		]),
 		E('td', { 'class': 'td' }, [
 			E('span', { 'data-field': 'destination' }, document.createTextNode(destinationSummary(rule))),
-			state.migrationLabels.has(rule)
-				? E('div', {}, statusPill(false, '', state.migrationLabels.get(rule))) : '',
 			E('button', {
 				'class': 'btn cbi-button-neutral',
 				'style': 'margin-left:.5em',
@@ -1434,31 +1422,6 @@ function bootstrapNote() {
 	]);
 }
 
-function migrationNote(status) {
-	const old = status.legacy_srs;
-	const notes = [];
-	if (old && old.lists && old.lists.length) {
-		notes.push(E('div', {}, _('При сохранении Zarap удалит списки sing-box (%s). Проверьте отмеченные правила.').format(old.lists.join(', '))));
-		if (old.trimmed && old.trimmed.length)
-			notes.push(E('div', {}, _('В смешанных правилах остались другие назначения. Проверьте следующие правила и маршрут по умолчанию. Трафик к адресам, которые были только в .srs, может пойти напрямую.')));
-		if (old.blocked && old.blocked.length) {
-			const macs = new Set();
-			for (const number of old.blocked) {
-				const rule = state.rules[number - 1];
-				if (rule)
-					rule.clients.forEach(mac => macs.add(mac));
-			}
-			if (macs.size)
-				notes.push(E('div', {}, _('Вместо правил без оставшихся назначений выбрана блокировка для %s. Kill switch и статические IP сохранятся. Чтобы восстановить доступ, задайте назначение и выберите нужное действие.').format(Array.from(macs).join(', '))));
-		}
-		if (old.dropped)
-			notes.push(E('div', {}, _('Исключено правил без устройств и оставшихся назначений — %s.').format(old.dropped)));
-	}
-	if ([status.bootstrap_dns, status.tunnel_dns].some(value => /^tls:\/\//i.test(value) || /#/.test(value)))
-		notes.push(E('div', {}, _('Xray не поддерживает старые настройки DNS с tls:// или #именем. Перед включением выберите поддерживаемый резолвер, например https://1.1.1.1/dns-query.')));
-	return notes.length ? E('div', { 'class': 'alert-message warning', 'id': 'zarap-migration' }, notes) : '';
-}
-
 // Значение читается из поля, а не из state: change срабатывает по потере
 // фокуса, и набранное, но не покинутое поле иначе уехало бы прежним.
 function tunnelValue() {
@@ -1611,7 +1574,6 @@ function parseTransfer(text) {
 		check(string(source.tag) && /^rs_\d+$/.test(source.tag) && !sources.has(source.tag) &&
 			plainText(source.label) && ['geosite', 'geoip'].includes(source.kind) && string(source.url) &&
 			/^https:\/\/[!-~]+$/.test(source.url) && !urls.has(source.url), _('Проверьте источники списков в экспорте.'));
-		check(!/^[^?#]*\.srs([?#]|$)/i.test(source.url), _('Xray не поддерживает списки sing-box (.srs). Выберите файл .dat'));
 		sources.add(source.tag);
 		urls.add(source.url);
 	}
@@ -1687,9 +1649,6 @@ function previewTransfer(config, local) {
 			document.querySelector('#zarap-resolve-all').checked = state.resolveAll;
 			for (const id of ['zarap-link', 'zarap-ruleset-url', 'zarap-ruleset-label'])
 				document.getElementById(id).value = '';
-			const migration = document.querySelector('#zarap-migration');
-			if (migration)
-				migration.remove();
 			ui.hideModal();
 			selectTab('setup');
 			refresh();
@@ -1872,7 +1831,6 @@ return view.extend({
 			tabPane('setup', [
 				E('div', { 'class': 'cbi-section' }, [
 					E('h3', {}, _('Состояние')),
-					migrationNote(status),
 					E('p', { 'class': status.state && status.state.endsWith('_error') ? 'error' : '' }, status.message || _('Состояние неизвестно')),
 					E('p', {}, [
 						statusPill(status.running, _('xray работает'), _('xray остановлен')),
@@ -2078,11 +2036,6 @@ return view.extend({
 										const address = url.value.trim();
 										if (!/^https:\/\/[!-~]+$/.test(address)) {
 											ui.addNotification(null, E('p', {}, _('Адрес списка должен начинаться с https://')), 'error');
-											url.focus();
-											return;
-										}
-										if (/^[^?#]*\.srs([?#]|$)/i.test(address)) {
-											ui.addNotification(null, E('p', {}, _('Xray не поддерживает списки sing-box (.srs). Выберите файл .dat')), 'error');
 											url.focus();
 											return;
 										}

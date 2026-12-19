@@ -22,7 +22,7 @@ describe('package_contract', () => {
 		for (const pkg of ['curl', 'firewall4', 'kmod-nft-tproxy', 'kmod-nft-socket', 'ip-full', 'ss'])
 			assert.ok(MAKEFILE.includes(`+${pkg}`), pkg);
 		assert.match(MAKEFILE, /LUCI_DEPENDS:=.*\bxray-core\b/);
-		assert.equal(MAKEFILE.includes('sing-box'), false);
+		assert.ok(BACKEND.includes("const COMPONENTS = { 'luci-app-zarap': true, 'xray-core': true }"));
 		assert.equal(MAKEFILE.includes('rpcd-mod-iwinfo'), false);
 	});
 
@@ -109,10 +109,10 @@ describe('package_contract', () => {
 		}
 	});
 
-	test('init script keeps policy routing alive when rolling back to legacy sing-box', () => {
+	test('init requires the Xray configuration before setting up policy routing', () => {
 		const initScript = readFileSync(join(PACKAGE_ROOT, 'root/etc/init.d/zarap'), 'utf8');
-		assert.ok(initScript.includes('LEGACY_CONFIG=/etc/zarap/sing-box.json'));
-		assert.ok(initScript.includes('[ -s "$CONFIG" ] || [ -s "$LEGACY_CONFIG" ]'));
+		assert.ok(initScript.includes('CONFIG=/etc/zarap/xray.json'));
+		assert.ok(initScript.includes('[ -s "$CONFIG" ] || {'));
 	});
 
 	test('taking dns over is reversible', () => {
@@ -125,11 +125,9 @@ describe('package_contract', () => {
 		const configure = BACKEND.split('function configure_dnsmasq(')[1].split('\n}')[0];
 		assert.ok(configure.includes('if (enabled && resolve_all)'));
 		assert.ok(configure.includes('dnsmasq_hand_back(uci, section)'));
-		assert.ok(configure.includes('managed_dns_tracked'));
 		assert.ok(configure.includes('managed_dns_servers'));
 		assert.ok(MAKEFILE.includes('for key in server noresolv cachesize; do'));
 		assert.ok(MAKEFILE.includes('saved_dns_'));
-		assert.ok(MAKEFILE.includes('zarap.main.managed_dns_tracked'));
 		assert.ok(MAKEFILE.includes('zarap.main.managed_dns_servers'));
 		assert.equal(MAKEFILE.includes('grep -E'), false);
 		assert.equal(MAKEFILE.includes('53(5[3-9]|[6-9][0-9])'), false);
@@ -165,8 +163,8 @@ describe('package_contract', () => {
 		const checkPos = applyBody.indexOf('check_runtime(enabled, LISTENER_WAIT)');
 		const cleanupPos = applyBody.indexOf('cleanup_stale_assets(plan.assets)');
 		assert.ok(checkPos > 0 && cleanupPos > checkPos, 'stale .dat cleanup must happen after check_runtime');
-		assert.ok(applyBody.includes('legacy_zarap_sing_box()'));
-		assert.ok(applyBody.includes('stop_legacy_sing_box()'));
+		const rollback = BACKEND.split('function rollback(')[1].split('\nfunction ')[0];
+		assert.ok(rollback.includes("system(['/etc/init.d/xray', 'restart'])"));
 	});
 
 	test('atomic temporary files share target directories and xray temp keeps .json extension', () => {

@@ -192,7 +192,7 @@ describe('rule_conditions', { skip: !ucode && 'no ucode interpreter available' }
 
 		assert.ok(rulesets([{ tag: 'ads', url: 'https://example.org/a.dat' }]).error.includes('Некорректное имя'));
 		assert.ok(rulesets([{ tag: 'rs_1', url: 'http://example.org/a.dat' }]).error.includes('https://'));
-		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.SRS?v=2' }]).error.includes('.srs'));
+		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/download?rev=1' }]).ok);
 		assert.ok(rulesets([{ tag: 'rs_1', url: 'example.org/a.dat' }]).error.includes('https://'));
 		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.dat', kind: 'domain' }]).error.includes('geosite'));
 		assert.match(rulesets([good.rulesets[0], { ...good.rulesets[0], tag: 'rs_2' }]).error, /уже добавлен/);

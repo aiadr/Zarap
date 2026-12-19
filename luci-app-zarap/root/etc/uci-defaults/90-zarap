@@ -1,7 +1,7 @@
 #!/bin/sh
 
 chmod 0600 /etc/config/zarap 2>/dev/null
-mkdir -p /etc/zarap /etc/zarap/assets /tmp/zarap
+mkdir -p /etc/zarap /etc/zarap/assets
 chmod 0700 /etc/zarap
 
 # OpenWrt's xray-core package ships with xray.enabled.enabled='0' by default.
