@@ -78,8 +78,69 @@ describe('nft_rules', { skip: !ucode && 'no ucode interpreter available' }, () =
 
 	const dnsClients = [
 		{ ip: '192.168.10.167', mac: '00:11:22:33:44:55' },
-		{ ip: '192.168.10.42', mac: '10:20:30:40:50:60' }
+		{ ip: '192.168.10.42', mac: '10:AB:3C:D4:5E:F0' }
 	];
+
+	function firewallReady(enabled, chains, clients = dnsClients) {
+		const script = `
+${constants}
+let chains = ${JSON.stringify(chains)};
+function capture(cmd) {
+	for (let name, output in chains)
+		if (index(cmd, 'zarap_' + name) >= 0)
+			return { code: 0, output: output };
+	return { code: 1, output: '' };
+}
+${liftMany(source, ['dns_rule_members', 'client_dns_firewall'])}
+printf('%J', client_dns_firewall(${enabled}, ${JSON.stringify(clients)}));`;
+		return JSON.parse(runUcode(ucode, script));
+	}
+
+	test('live DNS guards match complete IP/MAC pairs and the enabled state', () => {
+		const chains = enabled => Object.fromEntries([...generate(GUARDED, String(enabled), LAN, dnsClients)
+			.matchAll(/chain zarap_(\w+) \{([\s\S]*?)\n\}/g)].map(m => [m[1], m[2].toLowerCase()]));
+		const on = chains(true), off = chains(false);
+		assert.equal(firewallReady(true, on), true);
+		assert.equal(firewallReady(false, off), true);
+		assert.equal(firewallReady(false, on), false);
+		assert.equal(firewallReady(false, { ...off, dns_redirect: on.dns_redirect }), false);
+		assert.equal(firewallReady(false, { prerouting: on.prerouting }), false);
+		assert.equal(firewallReady(true, off), false);
+		for (const name of ['prerouting', 'dns_redirect', 'dns_guard']) {
+			const swapped = on[name].replace('192.168.10.42 . 10:ab', '192.168.10.167 . 10:ab');
+			assert.equal(firewallReady(true, { ...on, [name]: swapped }), false, name);
+		}
+		for (const ip of ['192.168.10.4', '192.168.10.43', '']) {
+			const changed = [dnsClients[0], { ...dnsClients[1], ip }];
+			assert.equal(firewallReady(true, on, changed), false);
+			assert.equal(firewallReady(false, off, changed), false);
+		}
+	});
+
+	test('runtime accepts nft output for singleton and multiple DNS clients', { skip: nftInfo.skip }, () => {
+		const table = ['inet', 'zarap_dns_test_' + process.pid];
+		for (const clients of [dnsClients.slice(1), dnsClients]) {
+			for (const enabled of [true, false]) {
+				// Install only DNS rules on a fictitious interface in an isolated table.
+				const text = generate(GUARDED, String(enabled), "'zarap-test0'", clients);
+				const dns = text.slice(text.indexOf('chain zarap_'), text.indexOf('chain zarap_killswitch_forward'))
+					.split('\n').filter(line => !line.includes('@zarap_direct_v4') && !line.includes('tproxy ip')).join('\n');
+				const added = runNftFile(`table ${table.join(' ')} {\n${dns}\n}\n`);
+				assert.equal(added.status, 0, added.stderr);
+				try {
+					const chains = {};
+					for (const name of enabled ? ['prerouting', 'dns_guard', 'dns_redirect'] : ['prerouting']) {
+						const live = runNft(['-n', 'list', 'chain', ...table, 'zarap_' + name]);
+						assert.equal(live.status, 0, live.stderr);
+						chains[name] = live.stdout;
+					}
+					assert.ok(firewallReady(enabled, chains, clients), JSON.stringify(chains));
+				} finally {
+					runNft(['delete', 'table', ...table]);
+				}
+			}
+		}
+	});
 
 	test('client DNS skips TProxy and must be redirected or dropped, including when disabled', () => {
 		for (const enabled of [true, false]) {

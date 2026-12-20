@@ -181,17 +181,29 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 
 	test('status flags a stale plaintext config even with the new firewall and ports', () => {
 		const config = generate([OUT_1], [{ clients: [Object.keys(ADDRESSES)[0]], target: 'out_1' }], 'direct');
-		function ready(value, via = 'out_1') {
+		function ready(value, via = 'out_1', ip = '192.168.1.50') {
 			return runUcodeJson(ucode, `${prelude}
 const CONFIG = 'fixture';
 function readfile(file) { return ${JSON.stringify(JSON.stringify(config))}; }
 ${liftMany(source, ['client_dot_configured'])}
-printf('%J', client_dot_configured([{ target: '${via}' }], ${JSON.stringify(value)}));`);
+printf('%J', client_dot_configured([{ target: '${via}', ip: '${ip}' }], ${JSON.stringify(value)}));`);
 		}
 		assert.equal(ready(''), true);
 		assert.equal(ready('', 'out_2'), false);
 		assert.equal(ready('tls://1.1.1.1:853#wrong.test'), false);
 		const out = config.outbounds.find(o => o.tag === 'zarap-client-dns-out_1');
+		assert.equal(ready('', 'out_1', '192.168.1.5'), false);
+		out.streamSettings.tlsSettings.allowInsecure = true;
+		assert.equal(ready(''), false);
+		delete out.streamSettings.tlsSettings.allowInsecure;
+		out.settings.rules[0].action = 'hijack';
+		assert.equal(ready(''), false);
+		out.settings.rules[0].action = 'direct';
+		const route = config.routing.rules.find(r => r.outboundTag === out.tag);
+		route.outboundTag = 'direct';
+		assert.equal(ready(''), false);
+		route.outboundTag = out.tag;
+		assert.equal(ready(''), true);
 		delete out.streamSettings.security;
 		assert.equal(ready(''), false);
 		delete out.streamSettings.tlsSettings;

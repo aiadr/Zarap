@@ -49,7 +49,7 @@ function validate_candidate() {
 		writefile(CONFIG_TMP, '{}');
 		writefile(NFT_TMP, '');
 	}
-	return { ok:readfile(ASSETS_DIR + '/one.dat') == 'valid', kind:'invalid', client_dns:1 };
+	return { ok:readfile(ASSETS_DIR + '/one.dat') == 'valid', kind:'invalid' };
 }
 let rollbacks = 0;
 function prepare_uci_candidate() { return { ok:stage != 3, kind:'prepare_failed' }; }
@@ -57,8 +57,7 @@ function activate_uci_candidate() { return stage != 4; }
 function sync_live_sets() { return { ok:true }; }
 function live_clients_match() { return true; }
 function rollback() { rollbacks++; return true; }
-function check_runtime() { return { ok:stage != 6 }; }
-function client_dns_ready() { return stage != 7; }
+function restart_xray_checked() { return { ok:stage < 5 || stage > 7, client_dns:stage != 7 }; }
 function cleanup_stale_assets() {}
 function clear_assets_backup() {}
 ${source}

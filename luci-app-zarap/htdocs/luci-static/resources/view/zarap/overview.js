@@ -1426,6 +1426,16 @@ function bootstrapNote() {
 	]);
 }
 
+function dotPreset(label, value) {
+	return E('button', {
+		'type': 'button', 'class': 'btn cbi-button-neutral',
+		'click': function() {
+			state.fullTunnelDns = value;
+			document.querySelector('#zarap-full-tunnel-dns').value = value;
+		}
+	}, label);
+}
+
 // Значение читается из поля, а не из state: change срабатывает по потере
 // фокуса, и набранное, но не покинутое поле иначе уехало бы прежним.
 function fullTunnelValue() {
@@ -1565,7 +1575,7 @@ function parseTransfer(text) {
 
 	const config = doc.config;
 	// Exports created before full-tunnel DoT have no separate resolver.
-	if (config && typeof config === 'object' && !Object.hasOwn(config, 'full_tunnel_dns'))
+	if (config && typeof config === 'object' && !Array.isArray(config) && !Object.hasOwn(config, 'full_tunnel_dns'))
 		config.full_tunnel_dns = DEFAULT_DOT;
 	fields(config, 'outbounds rules rulesets ruleset_detour ruleset_interval bootstrap_dns resolve_all tunnel_dns full_tunnel_dns final clients');
 	check(string(config.full_tunnel_dns));
@@ -1963,13 +1973,13 @@ return view.extend({
 						E('div', { 'class': 'cbi-value-field' }, [
 							E('input', {
 								'id': 'zarap-full-tunnel-dns', 'class': 'cbi-input-text',
-								'style': 'width:100%', 'placeholder': DEFAULT_DOT, 'list': 'zarap-dot-options',
+								'style': 'width:100%', 'placeholder': DEFAULT_DOT,
 								'value': state.fullTunnelDns,
 								'change': function(ev) { state.fullTunnelDns = ev.target.value.trim() || DEFAULT_DOT; }
 							}),
-							E('datalist', { 'id': 'zarap-dot-options' }, [
-								E('option', { 'value': DEFAULT_DOT }, 'Cloudflare'),
-								E('option', { 'value': 'tls://9.9.9.9:853#dns.quad9.net' }, 'Quad9')
+							E('div', { 'style': 'display:flex;gap:.5em;margin-top:.4em' }, [
+								dotPreset('Cloudflare', DEFAULT_DOT),
+								dotPreset('Quad9', 'tls://9.9.9.9:853#dns.quad9.net')
 							]),
 							E('div', { 'class': 'cbi-value-description' },
 								_('Для устройств с безусловным правилом на подключение. Запросы TCP/UDP на порт 53 шифруются от роутера до резолвера через VLESS устройства. Укажите tls://IPv4:порт#имя-сертификата. Если оставить поле пустым, Zarap выберет Cloudflare. При ошибке TLS или туннеля запросы блокируются. Локальные имена dnsmasq недоступны.'))

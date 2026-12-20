@@ -546,11 +546,19 @@ test('sends the resolver used inside the tunnel', async ({ page }) => {
   await expect(field).toHaveValue('https://1.1.1.1/dns-query');
 
   await field.fill('tcp://9.9.9.9');
-  await expect(page.locator('#zarap-full-tunnel-dns')).toHaveValue('tls://1.1.1.1:853#one.one.one.one');
+  const dot = page.locator('#zarap-full-tunnel-dns');
+  await expect(dot).toHaveValue('tls://1.1.1.1:853#one.one.one.one');
+  await page.getByRole('button', { name: 'Quad9', exact: true }).click();
+  await expect(dot).toHaveValue('tls://9.9.9.9:853#dns.quad9.net');
+  await page.getByRole('button', { name: 'Cloudflare', exact: true }).click();
+  await expect(dot).toHaveValue('tls://1.1.1.1:853#one.one.one.one');
+  await dot.fill('tls://192.0.2.5:8853#resolver.test');
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   await expect(page.getByText('Конфигурация применена')).toBeVisible();
 
   const calls = await page.evaluate(() => window.__rpcCalls);
+  expect(applyArgs(calls.find(call => call.method === 'apply')).full_tunnel_dns)
+    .toEqual('tls://192.0.2.5:8853#resolver.test');
   expect(applyArgs(calls.find(call => call.method === 'apply')).tunnel_dns)
     .toEqual('tcp://9.9.9.9');
 });

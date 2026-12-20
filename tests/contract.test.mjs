@@ -155,12 +155,12 @@ describe('package_contract', () => {
 		assert.ok(refreshBody.includes('backup_assets()'));
 		assert.ok(refreshBody.includes('restore_assets(backed.files)'));
 		assert.ok(refreshBody.includes('xray_test(CONFIG)'));
-		assert.ok(refreshBody.includes('check_runtime(true, LISTENER_WAIT)'));
+		assert.ok(refreshBody.includes('restart_xray_checked()'));
 		assert.ok(refreshBody.includes('startup_hint(rulesets)'));
 		assert.ok(refreshBody.includes('if (!enabled) {'));
 
 		const applyBody = BACKEND.split('function apply_candidate(')[1].split('\nfunction ')[0];
-		const checkPos = applyBody.indexOf('check_runtime(enabled, LISTENER_WAIT)');
+		const checkPos = applyBody.indexOf('restart_xray_checked()');
 		const cleanupPos = applyBody.indexOf('cleanup_stale_assets(plan.assets)');
 		assert.ok(checkPos > 0 && cleanupPos > checkPos, 'stale .dat cleanup must happen after check_runtime');
 		const rollback = BACKEND.split('function rollback(')[1].split('\nfunction ')[0];
@@ -179,8 +179,8 @@ describe('package_contract', () => {
 		for (const check of [
 			'running && listener && firewall && rule && route',
 			'check_runtime(enabled)',
-			'check_runtime(enabled, LISTENER_WAIT)',
-			'check_runtime(true, LISTENER_WAIT)'
+			'check_runtime(false)',
+			'check_runtime(true, LISTENER_WAIT, previous)'
 		]) {
 			assert.ok(BACKEND.includes(check), check);
 		}

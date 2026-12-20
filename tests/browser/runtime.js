@@ -207,7 +207,7 @@ window.E = function(tag, attributes, children) {
       element[name] = true;
     else if (name === 'class')
       element.className = value;
-    else if (name in element && name !== 'list' && !name.startsWith('data-'))
+    else if (name in element && !name.startsWith('data-'))
       element[name] = value;
     else
       element.setAttribute(name, value);
