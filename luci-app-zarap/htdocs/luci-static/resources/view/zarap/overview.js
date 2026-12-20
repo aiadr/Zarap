@@ -17,7 +17,7 @@ const callUpdateComponent = rpc.declare({ object: 'zarap', method: 'update_compo
 
 function notify(result, successText) {
 	if (result && result.ok) {
-		ui.addNotification(null, E('p', successText), 'info');
+		ui.addNotification(null, E('p', {}, document.createTextNode(successText)), 'info');
 		return true;
 	}
 	const titles = {
@@ -86,7 +86,7 @@ function statusPill(ok, yesText, noText) {
 	return E('span', {
 		'class': ok ? 'label success' : 'label warning',
 		'style': 'display:inline-block;margin-right:.5em'
-	}, ok ? yesText : noText);
+	}, document.createTextNode(ok ? yesText : noText));
 }
 
 const DEFAULT_DOT = 'tls://1.1.1.1:853#one.one.one.one';
@@ -410,7 +410,7 @@ function routingCell(mac) {
 	return E('span', { 'data-field': 'target' }, [
 		label,
 		E('small', { 'data-field': 'partial' },
-			' ' + _('кроме правил %s').format(routing.partial.join(', ')))
+			document.createTextNode(' ' + _('кроме правил %s').format(routing.partial.join(', '))))
 	]);
 }
 
@@ -427,19 +427,19 @@ function deviceRow(device) {
 		E('td', { 'class': 'td' }, guarded
 			? [ bindField(device, 'name', _('Имя устройства')) ]
 			: document.createTextNode(device.name || '')),
-		E('td', { 'class': 'td' }, device.mac),
+		E('td', { 'class': 'td' }, document.createTextNode(device.mac)),
 		E('td', { 'class': 'td' }, guarded
 			? [ bindField(device, 'ip', '192.168.1.100') ]
-			: (device.ip || '')),
+			: document.createTextNode(device.ip || '')),
 		E('td', { 'class': 'td' }, [ routingCell(device.mac) ]),
 		E('td', { 'class': 'td' }, [
 			device.connected ? statusPill(true, _('в сети'), '') : statusPill(false, '', _('не в сети')),
 			guarded && !state.appliedMacs.has(device.mac)
 				? statusPill(false, '', _('kill switch после применения'))
 				: killSwitch ? statusPill(true, _(' kill switch'), '') : '',
-			device.wireless && device.network ? E('small', {}, ' Wi-Fi: ' + device.network) : '',
+			device.wireless && device.network ? E('small', {}, document.createTextNode(' Wi-Fi: ' + device.network)) : '',
 			guarded && device.foreign_lease ? E('div', {}, FOREIGN_LEASE_NOTE) : '',
-			unavailable ? E('div', { 'class': 'error' }, reason) : ''
+			unavailable ? E('div', { 'class': 'error' }, document.createTextNode(reason)) : ''
 		])
 	]);
 }
@@ -498,7 +498,7 @@ function linkCell(outbound) {
 function outboundRow(outbound, owner) {
 	const used = referrers(outbound.tag);
 	return E('tr', { 'class': 'tr', 'data-tag': outbound.tag }, [
-		E('td', { 'class': 'td' }, outbound.tag),
+		E('td', { 'class': 'td' }, document.createTextNode(outbound.tag)),
 		E('td', { 'class': 'td' }, document.createTextNode(outbound.label || '—')),
 		linkCell(outbound),
 		E('td', { 'class': 'td' }, [
@@ -639,8 +639,8 @@ function devicePicker(rule, owner, onDone) {
 			return E('tr', { 'class': 'tr' }, [
 				E('td', { 'class': 'td' }, [ box ]),
 				E('td', { 'class': 'td' }, [ name ]),
-				E('td', { 'class': 'td' }, device.mac),
-				E('td', { 'class': 'td' }, device.ip || '—'),
+				E('td', { 'class': 'td' }, document.createTextNode(device.mac)),
+				E('td', { 'class': 'td' }, document.createTextNode(device.ip || '—')),
 				E('td', { 'class': 'td' }, blocked
 					? E('span', { 'class': 'label warning' }, _('приватный MAC'))
 					: (device.connected ? _('в сети') : ''))
@@ -941,7 +941,7 @@ function categoryPicker(source, chosen) {
 							box.checked = false;
 					drawChips(categories);
 				}
-			}, name + (missing ? _(' (нет в файле)') : '') + ' ×');
+			}, document.createTextNode(name + (missing ? _(' (нет в файле)') : '') + ' ×'));
 		}));
 	}
 
@@ -991,7 +991,7 @@ function categoryPicker(source, chosen) {
 		draw();
 	});
 	dom.content(panel, [ E('strong', {}, document.createTextNode(source.label || source.tag)),
-		E('small', {}, ' · ' + source.kind), chips, body ]);
+		E('small', {}, document.createTextNode(' · ' + source.kind)), chips, body ]);
 	draw();
 	return panel;
 }
@@ -1008,7 +1008,7 @@ function destinationPicker(rule, owner, onDone) {
 	const network = E('select', { 'class': 'cbi-input-select', 'data-field': 'network' });
 	[ { value: '', text: _('любой') }, { value: 'tcp', text: 'tcp' },
 	  { value: 'udp', text: 'udp' } ].forEach(function(option) {
-		network.appendChild(E('option', { 'value': option.value }, option.text));
+		network.appendChild(E('option', { 'value': option.value }, document.createTextNode(option.text)));
 	});
 	network.value = rule.network || '';
 
@@ -1018,7 +1018,7 @@ function destinationPicker(rule, owner, onDone) {
 		if (!state.rulesets.some(source => ref.startsWith(source.tag + ':')))
 			sets.push(E('button', { 'class': 'btn cbi-button-negative', 'type': 'button',
 				'click': function(ev) { chosen.delete(ref); ev.currentTarget.remove(); }
-			}, _('Неизвестный список %s ×').format(ref)));
+			}, document.createTextNode(_('Неизвестный список %s ×').format(ref))));
 	}
 
 	const error = E('div', { 'class': 'error', 'style': 'display:none' });
@@ -1051,7 +1051,7 @@ function destinationPicker(rule, owner, onDone) {
 					const complaint = read.filter(function(part) { return part.error; })[0];
 					if (complaint) {
 						error.style.display = '';
-						dom.content(error, complaint.error);
+						dom.content(error, document.createTextNode(complaint.error));
 						return;
 					}
 					rule.domains = read[0].values;
@@ -1157,6 +1157,10 @@ async function addSource(source) {
 	}
 }
 
+function validSourceUrl(url) {
+	return /^https:\/\/[!-~]+$/.test(url) && !/[<>"'\\]/.test(url);
+}
+
 function rulesetRow(ruleset, owner) {
 	const used = rulesetReferrers(ruleset.tag);
 	const info = state.catalog.get(ruleset.url);
@@ -1165,9 +1169,9 @@ function rulesetRow(ruleset, owner) {
 	const tight = info && state.cache.free && info.size + CACHE_WARNING > state.cache.free;
 	return E('tr', { 'class': 'tr', 'data-ruleset': ruleset.tag }, [
 		E('td', { 'class': 'td' }, document.createTextNode(ruleset.label || ruleset.tag)),
-		E('td', { 'class': 'td' }, [ E('span', {}, spec),
+		E('td', { 'class': 'td' }, [ E('span', {}, document.createTextNode(spec)),
 			tight ? E('div', { 'class': 'error' }, _('Для хранения и обновления файла может не хватить места')) : '' ]),
-		E('td', { 'class': 'td' }, E('code', { 'style': 'word-break:break-all' }, ruleset.url)),
+		E('td', { 'class': 'td' }, E('code', { 'style': 'word-break:break-all' }, document.createTextNode(ruleset.url))),
 		E('td', { 'class': 'td' }, used.length
 			? statusPill(true, _('используется'), '')
 			: statusPill(false, '', _('не используется'))),
@@ -1215,7 +1219,7 @@ function rulesetDetourRow() {
 			return E('option', { 'value': outbound.tag }, document.createTextNode(outbound.label || outbound.tag));
 		}));
 	if (missing)
-		options.push(E('option', { 'value': state.rulesetDetour }, state.rulesetDetour));
+		options.push(E('option', { 'value': state.rulesetDetour }, document.createTextNode(state.rulesetDetour)));
 	const select = E('select', {
 		'id': 'zarap-ruleset-detour', 'class': 'cbi-input-select'
 	}, options);
@@ -1237,7 +1241,7 @@ function rulesetDetourRow() {
 		return E('option', { 'value': pair[0] }, pair[1]);
 	});
 	if (!intervalPresets.some(function(pair) { return pair[0] === state.rulesetInterval; }))
-		intervalOptions.push(E('option', { 'value': state.rulesetInterval }, state.rulesetInterval));
+		intervalOptions.push(E('option', { 'value': state.rulesetInterval }, document.createTextNode(state.rulesetInterval)));
 	const intervalSelect = E('select', {
 		'id': 'zarap-ruleset-interval', 'class': 'cbi-input-select'
 	}, intervalOptions);
@@ -1313,7 +1317,7 @@ function rulesetRefreshRow(owner) {
 				refresh();
 			})
 		}, _('Обновить списки сейчас')),
-		E('small', { 'style': 'margin-left:.5em' }, note),
+		E('small', { 'style': 'margin-left:.5em' }, document.createTextNode(note)),
 		pending ? E('div', { 'data-field': 'ruleset-refresh-pending' },
 			E('small', {}, applied
 				? _('Есть несохранённые изменения источников или категорий — обновится то, что уже применено')
@@ -1420,7 +1424,7 @@ function bootstrapNote() {
 	if (!unresolved)
 		return '';
 	return E('div', { 'class': 'alert-message warning', 'data-field': 'bootstrap-unresolved' }, [
-		E('strong', {}, _('Имя сервера подключения не разрешается: ') + unresolved),
+		E('strong', {}, document.createTextNode(_('Имя сервера подключения не разрешается: ') + unresolved)),
 		E('br'),
 		_('Резолвер %s не отвечает или отдаёт неверный ответ. Пока имя не разрешается, подключение не поднимается: соединения устанавливаются, а трафик не идёт. Попробуйте local — резолвер самого роутера.').format(state.bootstrapDns)
 	]);
@@ -1532,7 +1536,7 @@ function exportPolicy() {
 		return text;
 	}
 	catch (error) {
-		ui.addNotification(null, E('p', {}, _('Экспорт невозможен. Проверьте конфигурацию. ') + error.message), 'error');
+		ui.addNotification(null, E('p', {}, document.createTextNode(_('Экспорт невозможен. Проверьте конфигурацию. ') + error.message)), 'error');
 		return null;
 	}
 }
@@ -1597,7 +1601,7 @@ function parseTransfer(text) {
 		fields(source, 'tag label url kind');
 		check(string(source.tag) && /^rs_\d+$/.test(source.tag) && !sources.has(source.tag) &&
 			plainText(source.label) && ['geosite', 'geoip'].includes(source.kind) && string(source.url) &&
-			/^https:\/\/[!-~]+$/.test(source.url) && !urls.has(source.url), _('Проверьте источники списков в экспорте.'));
+			validSourceUrl(source.url) && !urls.has(source.url), _('Проверьте источники списков в экспорте.'));
 		sources.add(source.tag);
 		urls.add(source.url);
 	}
@@ -1829,7 +1833,7 @@ function updateRow(name, data, owner, runtimeStatus) {
 			name === 'xray-core' ? E('div', {}, statusPill(runtimeStatus && runtimeStatus.running,
 				_('процесс работает'), _('процесс остановлен'))) : ''
 		]),
-		E('td', { 'class': 'td' }, data.candidate || '—'),
+		E('td', { 'class': 'td' }, document.createTextNode(data.candidate || '—')),
 		E('td', { 'class': 'td' }, action)
 	]);
 }
@@ -1856,16 +1860,16 @@ return view.extend({
 			tabPane('setup', [
 				E('div', { 'class': 'cbi-section' }, [
 					E('h3', {}, _('Состояние')),
-					E('p', { 'class': status.state && status.state.endsWith('_error') ? 'error' : '' }, status.message || _('Состояние неизвестно')),
+					E('p', { 'class': status.state && status.state.endsWith('_error') ? 'error' : '' }, document.createTextNode(status.message || _('Состояние неизвестно'))),
 					E('p', {}, [
 						statusPill(status.running, _('xray работает'), _('xray остановлен')),
 						statusPill(status.listener, _('TProxy слушает'), _('нет TProxy-порта')),
 						statusPill(status.firewall, _('kill switch активен'), _('нет правил firewall')),
 						statusPill(status.routing, _('маршрутизация активна'), _('нет policy routing'))
 					]),
-					E('p', {}, status.capture && status.capture.interface
+					E('p', {}, document.createTextNode(status.capture && status.capture.interface
 						? _('Захват трафика: интерфейс %s').format(status.capture.interface)
-						: _('LAN-интерфейс не определён')),
+						: _('LAN-интерфейс не определён'))),
 					E('div', { 'class': 'right', 'style': ACTION_ROW }, [
 						E('button', {
 							'class': 'btn cbi-button-action',
@@ -1879,7 +1883,7 @@ return view.extend({
 						E('button', {
 							'class': 'btn cbi-button-negative',
 							'disabled': status.enabled ? null : '',
-							'title': status.enabled ? '' : _('Zarap уже выключен'),
+							'title': status.enabled ? _('Выключить Zarap до ручного включения. Kill switch останется активным') : _('Zarap уже выключен'),
 							'click': ui.createHandlerFn(this, async function() {
 								if (notify(await callStop(), _('Zarap остановлен; kill switch для выбранных устройств сохранён')))
 									window.location.reload();
@@ -2076,8 +2080,11 @@ return view.extend({
 										const kind = document.querySelector('#zarap-ruleset-kind');
 										const label = document.querySelector('#zarap-ruleset-label');
 										const address = url.value.trim();
-										if (!/^https:\/\/[!-~]+$/.test(address)) {
-											ui.addNotification(null, E('p', {}, _('Адрес списка должен начинаться с https://')), 'error');
+										if (!validSourceUrl(address)) {
+											const message = address.startsWith('https://') && address.length > 'https://'.length
+												? _('В адресе списка недопустимы пробелы, кавычки, угловые скобки и обратная косая черта. Используйте URL-кодирование.')
+												: _('Введите полный адрес списка, начиная с https://');
+											ui.addNotification(null, E('p', {}, message), 'error');
 											url.focus();
 											return;
 										}
@@ -2207,7 +2214,7 @@ return view.extend({
 							}
 						}, _('Скопировать журнал'))
 					]),
-					E('pre', { 'style': 'max-height:24em;overflow:auto;white-space:pre-wrap' }, logs || _('Записей пока нет'))
+					E('pre', { 'style': 'max-height:24em;overflow:auto;white-space:pre-wrap' }, document.createTextNode(logs || _('Записей пока нет')))
 				])
 			])
 

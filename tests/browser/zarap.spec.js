@@ -425,6 +425,11 @@ test('requires HTTPS and accepts a DAT endpoint without a file extension', async
   await expect(page.locator('#notifications .error')).toContainText('https://');
   await expect(url).toBeFocused();
   await expect(page.locator('tr[data-ruleset="rs_2"]')).toHaveCount(0);
+  await url.fill('https://example.org/<geo>.dat');
+  await page.locator('#zarap-add-ruleset').click();
+  await expect(page.locator('#notifications .error').last()).toContainText('угловые скобки');
+  await expect(url).toBeFocused();
+  expect(await page.evaluate(() => window.__rpcCalls.some(call => call.method === 'inspect_ruleset'))).toBe(false);
   await url.fill('https://example.org/download?rev=1');
   await page.locator('#zarap-add-ruleset').click();
   await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('geosite · 4 КиБ');
@@ -1354,4 +1359,21 @@ test('export calls out a pending VLESS link and an empty device list has no disa
   await modal.getByText('Предпросмотр', { exact: true }).click();
   await expect(modal).toContainText('устройств с kill switch — 0');
   await expect(modal).not.toContainText('Zarap выключен');
+});
+
+test('LuCI renders logs, status and source URLs as literal text', async ({ page }) => {
+  const marker = '<b data-marker="literal">текст</b>';
+  await page.addInitScript(value => {
+    window.__logsOverride = value;
+    window.__statusOverride = {
+      message: value,
+      rulesets: [{ tag: 'rs_1', label: 'Test', kind: 'geosite', url: 'https://example.test/' + value }]
+    };
+  }, marker);
+  await openZarap(page);
+  await expect(page.locator('#app')).toContainText(marker);
+  await expect(page.locator('#zarap-rulesets-body code')).toHaveText('https://example.test/' + marker);
+  await openMaintenance(page);
+  await expect(page.locator('#zarap-tab-maintenance pre')).toHaveText(marker);
+  await expect(page.locator('[data-marker]')).toHaveCount(0);
 });

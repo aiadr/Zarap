@@ -6,23 +6,26 @@ const ucode = findUcode();
 
 describe('runtime_check', { skip: !ucode && 'no ucode interpreter available' }, () => {
 	const body = liftMany(readBackend(), [
-		'tproxy_pid', 'client_dns_listening', 'check_runtime', 'restart_xray_checked'
+		'guarded_macs', 'tproxy_pid', 'client_dns_listening', 'lease_guard_matches', 'check_runtime', 'restart_xray_checked'
 	]);
 
 	function runCheck(appearsAt, waitSeconds, {
 		enabled = true, nftCode = 0, dns = false, udpAt = 1, restart = false,
-		oldUntil = 0, wrongPid = false, runningAt = 1, configOk = true
+		oldUntil = 0, wrongPid = false, runningAt = 1, configOk = true, lease = null
 	} = {}) {
 		const stubs = `
 const CAPTURE_PORT = 7893, CLIENT_DNS_PORT = 7894, LISTENER_WAIT = ${waitSeconds};
 let probes = 0, sleeps = 0, started = ${!restart};
-function saved_rules() { return []; }
+let lease = ${JSON.stringify(lease)};
+function saved_rules() { return lease ? [{ clients: ['00:11:22:33:44:55'] }] : []; }
 function saved_full_tunnel_dns() { return ''; }
-function lease_addresses() { return {}; }
+function lease_addresses() { return { '00:11:22:33:44:55': lease }; }
 function client_dns_plan() { return ${dns ? '[{}]' : '[]'}; }
 function client_dns_firewall() { return true; }
 function client_dot_configured() { return ${configOk}; }
 function capture(command) {
+	if (index(command, 'zarap_lease_guard') >= 0)
+		return { code: 0, output: 'table inet fw4 { chain zarap_lease_guard { ip saddr . ether saddr 192.168.1.4 . 00:11:22:33:44:55 return ether saddr 00:11:22:33:44:55 drop ip saddr 192.168.1.4 drop } }' };
 	if (index(command, ':7893') >= 0) {
 		if (started) probes++;
 		let old = !started || probes <= ${oldUntil};
@@ -90,6 +93,15 @@ function system(command) {
 		const result = runCheck(1, 5);
 		assert.equal(result.health.listener, true);
 		assert.equal(result.probes, 1);
+	});
+
+	test('a manual DHCP change invalidates the reported firewall state even without dedicated DNS', () => {
+		for (const enabled of [true, false]) {
+			assert.ok(runCheck(1, 0, { enabled, lease: '192.168.1.4' }).health.ok);
+			const { health } = runCheck(1, 0, { enabled, lease: '192.168.1.42' });
+			assert.equal(health.firewall, false);
+			assert.equal(health.ok, false);
+		}
 	});
 
 	test('the firewall state is reported with the proxy switched off', () => {
