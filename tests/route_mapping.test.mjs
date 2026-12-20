@@ -29,7 +29,7 @@ const ucode = findUcode();
 describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, () => {
 	const source = readBackend();
 	const constants = liftConstants(source, [
-		'const CAPTURE_PORT', 'const INBOUND_TAG', 'const RESERVED_TAGS',
+		'const CLIENT_DNS_', 'const CAPTURE_PORT', 'const INBOUND_TAG', 'const RESERVED_TAGS',
 		'const DNS_TAG', 'const DNS_PORT', 'const DNS_OUT_TAG',
 		'const DNS_UPSTREAM', 'const BOOTSTRAP_TAG', 'const BOOTSTRAP_DEFAULT',
 		'const BOOTSTRAP_SCHEMES', 'const TUNNEL_DEFAULT'
@@ -37,9 +37,9 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 	const prelude = `${constants}\n${liftMany(source, [
 		'valid_outbound_tag', 'valid_ipv4', 'is_domain', 'result_error',
 		'input_error', 'parse_resolver', 'xray_dns_server', 'parse_bootstrap',
-		'parse_tunnel_dns', 'outbound_json', 'dns_routes', 'dns_domain_tags',
+		'parse_tunnel_dns', 'parse_full_tunnel_dns', 'outbound_json', 'dns_routes', 'dns_domain_tags',
 		'xray_domains', 'url_hostname', 'geodata_cron', 'asset_filename',
-		'ruleset_plan', 'rule_jsons', 'xray_config'
+		'ruleset_plan', 'rule_jsons', 'conditional_rule', 'client_dns_plan', 'xray_config'
 	])}`;
 
 	function assetFile(url) {
@@ -54,11 +54,12 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 		bootstrap = '',
 		resolveAll = false,
 		tunnelDns = '',
+		fullTunnelDns = '',
 		skipAssets = null
 	} = {}) {
 		return runUcodeJson(
 			ucode,
-			`${prelude}\nprintf('%J', xray_config(${JSON.stringify(outbounds)}, ${JSON.stringify(rules)}, ${JSON.stringify(final)}, ${JSON.stringify(addresses)}, ${JSON.stringify(rulesets)}, ${JSON.stringify(rulesetDetour)}, ${JSON.stringify(bootstrap)}, ${resolveAll ? 'true' : 'false'}, ${JSON.stringify(tunnelDns)}, ${JSON.stringify(skipAssets)}, ${JSON.stringify(rulesetInterval)}));\n`
+			`${prelude}\nprintf('%J', xray_config(${JSON.stringify(outbounds)}, ${JSON.stringify(rules)}, ${JSON.stringify(final)}, ${JSON.stringify(addresses)}, ${JSON.stringify(rulesets)}, ${JSON.stringify(rulesetDetour)}, ${JSON.stringify(bootstrap)}, ${resolveAll ? 'true' : 'false'}, ${JSON.stringify(tunnelDns)}, ${JSON.stringify(skipAssets)}, ${JSON.stringify(rulesetInterval)}, ${JSON.stringify(fullTunnelDns)}));\n`
 		);
 	}
 
@@ -134,14 +135,104 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 			{ clients: ['AA:BB:CC:DD:EE:FF'], target: 'direct' }
 		];
 		const config = generate([OUT_1], rules, 'direct');
-		assert.deepEqual(config.routing.rules.map((r) => r.outboundTag), ['out_1', 'block', 'direct', 'direct']);
+		assert.deepEqual(tproxyRules(config).map((r) => r.outboundTag), ['out_1', 'block', 'direct', 'direct']);
 		assert.ok(tags(config).includes('block'));
 		assert.equal(config.outbounds.find((o) => o.tag === 'block').protocol, 'blackhole');
 	});
 
+	test('client DNS uses the first whole-device target, independent of domain, fallback and DNS takeover', () => {
+		const [a, b, c] = Object.keys(ADDRESSES);
+		const rules = [
+			{ clients: [a], ports: ['443'], target: 'direct' },
+			{ domains: ['office.test'], target: 'out_1' },
+			{ clients: [c], target: 'direct' },
+			{ clients: [a, c], target: 'out_2' },
+			{ clients: [a, b], target: 'out_1' }
+		];
+		for (const resolveAll of [false, true]) {
+			const config = generate([OUT_1, OUT_2], rules, 'direct', {
+				resolveAll, bootstrap: 'udp://192.0.2.1', tunnelDns: 'udp://192.0.2.2:5053',
+				fullTunnelDns: 'tls://192.0.2.3:8853#resolver.test'
+			});
+			const tag = 'zarap-client-dns';
+			const inbound = config.inbounds.find(i => i.tag === tag);
+			assert.equal(inbound.port, 7894);
+			assert.equal(inbound.settings.network, 'tcp,udp');
+			const routes = config.routing.rules.filter(r => r.inboundTag.includes(tag));
+			assert.equal(routes.length, 3);
+			assert.equal(routes.at(-1).outboundTag, 'block');
+			assert.equal(routes.at(-1).source, undefined);
+			for (const [mac, via] of [[a, 'out_2'], [b, 'out_1']]) {
+				const route = routes.find(r => r.source?.includes(ADDRESSES[mac] + '/32'));
+				assert.deepEqual(route.source, [ADDRESSES[mac] + '/32']);
+				const dns = config.outbounds.find(o => o.tag === route.outboundTag);
+				assert.equal(dns.streamSettings.sockopt.dialerProxy, via);
+				assert.equal(dns.streamSettings.security, 'tls');
+				assert.deepEqual(dns.streamSettings.tlsSettings, {
+					serverName: 'resolver.test', alpn: ['dot'], fingerprint: 'hellogolang'
+				});
+				assert.deepEqual(dns.settings, {
+					rewriteNetwork: 'tcp', rewriteAddress: '192.0.2.3', rewritePort: 8853,
+					rules: [{ action: 'direct' }]
+				});
+			}
+		}
+	});
+
+	test('status flags a stale plaintext config even with the new firewall and ports', () => {
+		const config = generate([OUT_1], [{ clients: [Object.keys(ADDRESSES)[0]], target: 'out_1' }], 'direct');
+		function ready(value, via = 'out_1', ip = '192.168.1.50') {
+			return runUcodeJson(ucode, `${prelude}
+const CONFIG = 'fixture';
+function readfile(file) { return ${JSON.stringify(JSON.stringify(config))}; }
+${liftMany(source, ['client_dot_configured'])}
+printf('%J', client_dot_configured([{ target: '${via}', ip: '${ip}' }], ${JSON.stringify(value)}));`);
+		}
+		assert.equal(ready(''), true);
+		assert.equal(ready('', 'out_2'), false);
+		assert.equal(ready('tls://1.1.1.1:853#wrong.test'), false);
+		const out = config.outbounds.find(o => o.tag === 'zarap-client-dns-out_1');
+		assert.equal(ready('', 'out_1', '192.168.1.5'), false);
+		out.streamSettings.tlsSettings.allowInsecure = true;
+		assert.equal(ready(''), false);
+		delete out.streamSettings.tlsSettings.allowInsecure;
+		out.settings.rules[0].action = 'hijack';
+		assert.equal(ready(''), false);
+		out.settings.rules[0].action = 'direct';
+		const route = config.routing.rules.find(r => r.outboundTag === out.tag);
+		route.outboundTag = 'direct';
+		assert.equal(ready(''), false);
+		route.outboundTag = out.tag;
+		assert.equal(ready(''), true);
+		delete out.streamSettings.security;
+		assert.equal(ready(''), false);
+		delete out.streamSettings.tlsSettings;
+		out.settings.rewritePort = 53;
+		assert.equal(ready(''), false);
+	});
+
+	test('conditional, direct and blocked clients do not turn on the dedicated DNS socket', () => {
+		const [a, b, c] = Object.keys(ADDRESSES);
+		const config = generate([OUT_1], [
+			{ clients: [a], domains: ['site.test'], target: 'out_1' },
+			{ clients: [b], target: 'direct' },
+			{ clients: [c], target: 'block' },
+			{ clients: [b, c], target: 'out_1' }
+		], 'out_1');
+		assert.ok(!config.inbounds.some(i => i.tag === 'zarap-client-dns'));
+		assert.ok(config.inbounds.some(i => i.tag === 'zarap-dns'));
+	});
+
 	test('direct and block outbounds are declared only when referenced', () => {
 		const proxied = generate([OUT_1], [{ clients: ['00:11:22:33:44:55'], target: 'out_1' }], 'out_1');
-		assert.deepEqual(tags(proxied), ['out_1']);
+		assert.deepEqual(tags(proxied), ['out_1', 'zarap-client-dns-out_1', 'block']);
+		const dns = proxied.outbounds.find(o => o.tag === 'zarap-client-dns-out_1');
+		assert.equal(dns.settings.rewriteNetwork, 'tcp');
+		assert.equal(dns.settings.rewritePort, 853);
+		assert.equal(dns.streamSettings.security, 'tls');
+		assert.equal(dns.streamSettings.tlsSettings.serverName, 'one.one.one.one');
+		assert.equal(dns.settings.rewriteAddress, '1.1.1.1');
+		assert.equal(dns.streamSettings.sockopt.dialerProxy, 'out_1');
 
 		const byRule = generate([OUT_1], [{ clients: ['00:11:22:33:44:55'], target: 'direct' }], 'out_1');
 		assert.deepEqual(tags(byRule), ['out_1', 'direct']);

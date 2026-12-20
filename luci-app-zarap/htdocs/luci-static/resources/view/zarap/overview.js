@@ -5,8 +5,8 @@
 'require view';
 
 const callStatus = rpc.declare({ object: 'zarap', method: 'status', params: [ 'include_macs' ] });
-const callValidate = rpc.declare({ object: 'zarap', method: 'validate', params: [ 'outbounds', 'rules', 'rulesets', 'ruleset_detour', 'ruleset_interval', 'bootstrap_dns', 'resolve_all', 'tunnel_dns', 'clients', 'final' ] });
-const callApply = rpc.declare({ object: 'zarap', method: 'apply', params: [ 'enabled', 'outbounds', 'rules', 'rulesets', 'ruleset_detour', 'ruleset_interval', 'bootstrap_dns', 'resolve_all', 'tunnel_dns', 'clients', 'final' ] });
+const callValidate = rpc.declare({ object: 'zarap', method: 'validate', params: [ 'outbounds', 'rules', 'rulesets', 'ruleset_detour', 'ruleset_interval', 'bootstrap_dns', 'resolve_all', 'tunnel_dns', 'full_tunnel_dns', 'clients', 'final' ] });
+const callApply = rpc.declare({ object: 'zarap', method: 'apply', params: [ 'enabled', 'outbounds', 'rules', 'rulesets', 'ruleset_detour', 'ruleset_interval', 'bootstrap_dns', 'resolve_all', 'tunnel_dns', 'full_tunnel_dns', 'clients', 'final' ] });
 const callRestart = rpc.declare({ object: 'zarap', method: 'restart' });
 const callStop = rpc.declare({ object: 'zarap', method: 'stop' });
 const callLogs = rpc.declare({ object: 'zarap', method: 'logs' });
@@ -89,6 +89,8 @@ function statusPill(ok, yesText, noText) {
 	}, ok ? yesText : noText);
 }
 
+const DEFAULT_DOT = 'tls://1.1.1.1:853#one.one.one.one';
+
 // Everything the page is about to submit, held here rather than read back out
 // of the DOM. Editing rules means rows appear, vanish and change places, and
 // reading values off a table that is being rebuilt underneath does not survive
@@ -116,6 +118,7 @@ const state = {
 	resolveAll: false,
 	// Чем резолвятся имена, уезжающие в подключение.
 	tunnelDns: 'https://1.1.1.1/dns-query',
+	fullTunnelDns: DEFAULT_DOT,
 	cache: { size: 0, free: 0 },
 	// Сколько имён резолвится через прокси; считается роутером из применённых
 	// правил, поэтому это состояние роутера, а не страницы.
@@ -186,6 +189,7 @@ function loadPolicy(status, pending) {
 	state.bootstrapDns = status.bootstrap_dns || 'local';
 	state.resolveAll = !!status.resolve_all;
 	state.tunnelDns = status.tunnel_dns || 'https://1.1.1.1/dns-query';
+	state.fullTunnelDns = status.full_tunnel_dns || DEFAULT_DOT;
 	state.final = status.final || 'direct';
 }
 
@@ -1422,8 +1426,23 @@ function bootstrapNote() {
 	]);
 }
 
+function dotPreset(label, value) {
+	return E('button', {
+		'type': 'button', 'class': 'btn cbi-button-neutral',
+		'click': function() {
+			state.fullTunnelDns = value;
+			document.querySelector('#zarap-full-tunnel-dns').value = value;
+		}
+	}, label);
+}
+
 // Значение читается из поля, а не из state: change срабатывает по потере
 // фокуса, и набранное, но не покинутое поле иначе уехало бы прежним.
+function fullTunnelValue() {
+	const field = document.querySelector('#zarap-full-tunnel-dns');
+	return (field ? field.value.trim() : state.fullTunnelDns) || DEFAULT_DOT;
+}
+
 function tunnelValue() {
 	const field = document.querySelector('#zarap-tunnel-dns');
 	return field ? field.value.trim() : state.tunnelDns;
@@ -1503,6 +1522,7 @@ function exportPolicy() {
 		outbounds: submittedOutbounds(), rules: state.rules, rulesets: state.rulesets,
 		ruleset_detour: state.rulesetDetour, ruleset_interval: state.rulesetInterval,
 		bootstrap_dns: bootstrapValue(), resolve_all: resolveAllValue(), tunnel_dns: tunnelValue(),
+		full_tunnel_dns: fullTunnelValue(),
 		final: state.final, clients: leasedClients().map(client => ({ mac: client.mac, name: client.name }))
 	};
 	const text = JSON.stringify({ format: 'zarap', version: 1, config: config }, null, 2);
@@ -1554,7 +1574,11 @@ function parseTransfer(text) {
 	}
 
 	const config = doc.config;
-	fields(config, 'outbounds rules rulesets ruleset_detour ruleset_interval bootstrap_dns resolve_all tunnel_dns final clients');
+	// Exports created before full-tunnel DoT have no separate resolver.
+	if (config && typeof config === 'object' && !Array.isArray(config) && !Object.hasOwn(config, 'full_tunnel_dns'))
+		config.full_tunnel_dns = DEFAULT_DOT;
+	fields(config, 'outbounds rules rulesets ruleset_detour ruleset_interval bootstrap_dns resolve_all tunnel_dns full_tunnel_dns final clients');
+	check(string(config.full_tunnel_dns));
 	check([config.outbounds, config.rules, config.rulesets, config.clients].every(Array.isArray));
 	check(typeof config.resolve_all === 'boolean' && string(config.bootstrap_dns) && string(config.tunnel_dns));
 	check(string(config.ruleset_interval) && /^(?:[0-9]{1,4}[hd])?$/.test(config.ruleset_interval));
@@ -1646,6 +1670,7 @@ function previewTransfer(config, local) {
 			state.devices = Array.from(devices.values());
 			document.querySelector('#zarap-bootstrap-dns').value = state.bootstrapDns;
 			document.querySelector('#zarap-tunnel-dns').value = state.tunnelDns;
+			document.querySelector('#zarap-full-tunnel-dns').value = state.fullTunnelDns;
 			document.querySelector('#zarap-resolve-all').checked = state.resolveAll;
 			for (const id of ['zarap-link', 'zarap-ruleset-url', 'zarap-ruleset-label'])
 				document.getElementById(id).value = '';
@@ -1927,7 +1952,7 @@ return view.extend({
 							}),
 							E('div', { 'id': 'zarap-bootstrap-note' }, bootstrapNote()),
 							E('div', { 'class': 'cbi-value-description' },
-								_('Нужен, когда в ссылке подключения указан домен, а не адрес: имя сервера надо разрешить прежде, чем до него дозвониться, и через сам туннель это сделать нельзя. По умолчанию local — резолвер самого роутера, тот же, которым пользуются устройства сети. Остальные формы: https:// (DoH, например https://1.1.1.1/dns-query), tcp:// и udp:// — открытый запрос. Адрес только IPv4: резолвер, заданный именем, создаёт петлю. DoT (tls://) встроенный DNS xray-core не поддерживает.'))
+								_('Нужен, когда в ссылке подключения указан домен, а не адрес: имя сервера надо разрешить прежде, чем до него дозвониться, и через сам туннель это сделать нельзя. По умолчанию local — резолвер самого роутера, тот же, которым пользуются устройства сети. Остальные формы: https:// (DoH, например https://1.1.1.1/dns-query), tcp:// и udp:// — открытый запрос. Адрес только IPv4: резолвер, заданный именем, создаёт петлю. Для этого поля DoT недоступен.'))
 						])
 					]),
 					E('div', { 'class': 'cbi-value' }, [
@@ -1940,7 +1965,24 @@ return view.extend({
 								'change': function(ev) { state.tunnelDns = ev.target.value.trim(); }
 							}),
 							E('div', { 'class': 'cbi-value-description' },
-								_('Чем резолвятся имена, которые правило отправляет в подключение. Запрос уходит внутри туннеля, поэтому провайдер и соседние роутеры его не видят, а ответ приходит с того выхода, куда пойдёт трафик. Поддерживаются https:// (DoH), tcp:// и udp:// по IPv4, кроме local. По умолчанию https://1.1.1.1/dns-query. Ограничение xray-core: выбранный DoH (порт и путь) используется для записей A и AAAA; не-IP запросы (TXT, MX, SRV, HTTPS) пересылаются внутри туннеля обычным DNS на тот же IP (TCP/53 для https://, либо указанный tcp:///udp://).'))
+								_('Для устройств с выборочными правилами. При выборе DoH запросы A и AAAA для доменов из правил идут по HTTPS. Остальные типы записей идут через туннель по TCP/53 без шифрования после выхода с VPS.'))
+						])
+					]),
+					E('div', { 'class': 'cbi-value' }, [
+						E('label', { 'class': 'cbi-value-title', 'for': 'zarap-full-tunnel-dns' }, _('DNS полного туннеля (DoT)')),
+						E('div', { 'class': 'cbi-value-field' }, [
+							E('input', {
+								'id': 'zarap-full-tunnel-dns', 'class': 'cbi-input-text',
+								'style': 'width:100%', 'placeholder': DEFAULT_DOT,
+								'value': state.fullTunnelDns,
+								'change': function(ev) { state.fullTunnelDns = ev.target.value.trim() || DEFAULT_DOT; }
+							}),
+							E('div', { 'style': 'display:flex;gap:.5em;margin-top:.4em' }, [
+								dotPreset('Cloudflare', DEFAULT_DOT),
+								dotPreset('Quad9', 'tls://9.9.9.9:853#dns.quad9.net')
+							]),
+							E('div', { 'class': 'cbi-value-description' },
+								_('Для устройств с безусловным правилом на подключение. Запросы TCP/UDP на порт 53 шифруются от роутера до резолвера через VLESS устройства. Укажите tls://IPv4:порт#имя-сертификата. Если оставить поле пустым, Zarap выберет Cloudflare. При ошибке TLS или туннеля запросы блокируются. Локальные имена dnsmasq недоступны.'))
 						])
 					]),
 					E('div', { 'class': 'cbi-value' }, [
@@ -1949,7 +1991,7 @@ return view.extend({
 							E('input', { 'id': 'zarap-resolve-all', 'type': 'checkbox',
 								'checked': state.resolveAll ? '' : null }),
 							E('div', { 'class': 'cbi-value-description' },
-								_('Zarap забирает у dnsmasq весь DNS сети: для A и AAAA домены из правил и geosite-списков резолвятся через свои подключения, а всё остальное — напрямую, тем резолвером, что указан выше. Ограничение xray-core: не-IP запросы (TXT, MX, SRV, HTTPS) для ручных доменов идут через свой выход, а для geosite-списков и доменов без ручного правила — через первый выход обычным TCP/UDP DNS без DoH. Нужно там, где имена подменяет кто-то ещё: соседний роутер с FakeIP или провайдер. Без этого списки .dat остаются без DNS вовсе — тысячи имён в dnsmasq не перечислить. Цена: пока Zarap выключен или xray не поднялся, внешних имён в сети нет. Прежние настройки dnsmasq запоминаются и возвращаются при выключении Zarap и при удалении пакета. Резолвер выше при этом не может быть local — получилась бы петля.'))
+								_('На устройства с полным туннелем эта настройка не влияет. Для остальных устройств Zarap принимает запросы от dnsmasq. Для A и AAAA домены из правил и geosite-списков резолвятся через свои подключения, а всё остальное — напрямую, через поле «Резолвер адреса сервера». Ограничение xray-core: не-IP запросы (TXT, MX, SRV, HTTPS) для ручных доменов идут через свой выход, а для geosite-списков и доменов без ручного правила — через первый выход обычным TCP/UDP DNS без DoH. Нужно там, где имена подменяет кто-то ещё: соседний роутер с FakeIP или провайдер. Без этого списки .dat остаются без DNS вовсе — тысячи имён в dnsmasq не перечислить. Цена: пока Zarap выключен или xray не поднялся, внешних имён в сети нет. Прежние настройки dnsmasq запоминаются и возвращаются при выключении Zarap и при удалении пакета. Резолвер адреса сервера при этом не может быть local — получилась бы петля.'))
 						])
 					]),
 					E('div', { 'class': 'cbi-value' }, [
@@ -2071,7 +2113,7 @@ return view.extend({
 									return;
 								notify(await callValidate(submittedOutbounds(), state.rules,
 									state.rulesets, state.rulesetDetour, state.rulesetInterval,
-									bootstrapValue(), resolveAllValue(), tunnelValue(),
+									bootstrapValue(), resolveAllValue(), tunnelValue(), fullTunnelValue(),
 									leasedClients(), state.final),
 									_('Конфигурация корректна'));
 							})
@@ -2092,6 +2134,7 @@ return view.extend({
 									bootstrapValue(),
 									resolveAllValue(),
 									tunnelValue(),
+									fullTunnelValue(),
 									leasedClients(),
 									state.final
 								);

@@ -32,7 +32,7 @@ function saved_rulesets() { return [{url:'saved.dat'}, {url:'two.dat'}]; }
 function ruleset_plan() {
 	return { assets:map(files, function(name) { return { file:name, url:name }; }) };
 }
-function startup_hint() { return ''; }
+function startup_hint() { return 'Check .dat files'; }
 let stage;
 function system(cmd) {
 	if (index(cmd[0], '/etc/init.d/') == 0)
@@ -57,17 +57,26 @@ function activate_uci_candidate() { return stage != 4; }
 function sync_live_sets() { return { ok:true }; }
 function live_clients_match() { return true; }
 function rollback() { rollbacks++; return true; }
-function check_runtime() { return { ok:stage != 6 }; }
+function restart_xray_checked() {
+	if (stage == 6 || stage == 7)
+		return { ok:false, listener:stage == 7, client_dns:false };
+	return { ok:stage != 5 };
+}
 function cleanup_stale_assets() {}
 function clear_assets_backup() {}
 ${source}
-let states = [];
-for (stage = 1; stage <= 7; stage++) {
+let states = [], failures = [];
+for (stage = 1; stage <= 8; stage++) {
 	let result = apply_configuration({ enabled:true });
+	if (stage == 6 || stage == 7)
+		push(failures, result);
 	push(states, [result.ok ? 'success' : result.kind, !!access(ASSETS_DIR + '/one.dat'), !!access(ASSETS_DIR + '/two.dat')]);
 }
-printf('%J', [states, attempts, rollbacks]);`;
-	const [states, attempts, rollbacks] = runUcodeJson(ucode, script);
+printf('%J', [states, attempts, rollbacks, failures]);`;
+	const [states, attempts, rollbacks, [startup, dns]] = runUcodeJson(ucode, script);
+	assert.match(startup.details, /^Check \.dat files\n/);
+	assert.deepEqual(JSON.parse(startup.details.split('\n')[1]), { ok: false, listener: false, client_dns: false });
+	assert.match(dns.error, /защиту DNS/);
 	assert.deepEqual(states, [
 		['startup_error', false, false],
 		['invalid', false, false],
@@ -75,10 +84,11 @@ printf('%J', [states, attempts, rollbacks]);`;
 		['startup_error', false, false],
 		['startup_error', false, false],
 		['startup_error', false, false],
+		['startup_error', false, false],
 		['success', true, true]
 	]);
-	assert.equal(rollbacks, 3);
-	assert.deepEqual(attempts, Array(7).fill(['one.dat', 'two.dat']).flat());
+	assert.equal(rollbacks, 4);
+	assert.deepEqual(attempts, Array(8).fill(['one.dat', 'two.dat']).flat());
 	assert.equal(readFileSync(join(dir, 'saved.dat'), 'utf8'), 'saved');
 	assert.equal(existsSync(join(dir, '.two.dat.tmp')), false);
 });

@@ -5,32 +5,73 @@ import { findUcode, liftMany, readBackend, runUcodeJson } from './ucode_helper.m
 const ucode = findUcode();
 
 describe('runtime_check', { skip: !ucode && 'no ucode interpreter available' }, () => {
-	const body = liftMany(readBackend(), ['tproxy_listening', 'check_runtime']);
+	const body = liftMany(readBackend(), [
+		'tproxy_pid', 'client_dns_listening', 'check_runtime', 'restart_xray_checked'
+	]);
 
-	function runCheck(appearsAt, waitSeconds, { enabled = true, nftCode = 0 } = {}) {
+	function runCheck(appearsAt, waitSeconds, {
+		enabled = true, nftCode = 0, dns = false, udpAt = 1, restart = false,
+		oldUntil = 0, wrongPid = false, runningAt = 1, configOk = true
+	} = {}) {
 		const stubs = `
-let probes = 0;
+const CAPTURE_PORT = 7893, CLIENT_DNS_PORT = 7894, LISTENER_WAIT = ${waitSeconds};
+let probes = 0, sleeps = 0, started = ${!restart};
+function saved_rules() { return []; }
+function saved_full_tunnel_dns() { return ''; }
+function lease_addresses() { return {}; }
+function client_dns_plan() { return ${dns ? '[{}]' : '[]'}; }
+function client_dns_firewall() { return true; }
+function client_dot_configured() { return ${configOk}; }
 function capture(command) {
-	if (index(command, 'ss -H') >= 0) {
-		probes++;
-		return { code: 0, output: probes >= ${appearsAt}
-			? 'tcp LISTEN 0 0 0.0.0.0:7893 users:(("xray",pid=1,fd=7))'
+	if (index(command, ':7893') >= 0) {
+		if (started) probes++;
+		let old = !started || probes <= ${oldUntil};
+		return { code: 0, output: old || probes >= ${appearsAt}
+			? 'tcp LISTEN 0 0 *:7893 users:(("xray",pid=' + (old ? '1' : '12') + ',fd=7))'
 			: '' };
 	}
-	return { code: 0, output: '' };
+	if (index(command, ':7894') >= 0) {
+		let tcp = 'tcp LISTEN 0 0 *:7894 users:(("xray",pid=12,fd=8))';
+		let udp = 'udp UNCONN 0 0 *:7894 users:(("xray",pid=${wrongPid ? 123 : 12},fd=9))';
+		return { code: 0, output: probes >= ${udpAt} ? tcp + '\\n' + udp : tcp };
+	}
+	die('unexpected capture');
 }
 function system(command) {
+	if (type(command) == 'array' && command[1] == 'restart') started = true;
+	if (type(command) == 'array' && command[1] == 'running') return sleeps + 1 >= ${runningAt} ? 0 : 1;
+	if (type(command) == 'array' && command[0] == '/bin/sleep') sleeps++;
 	if (index(command, 'zarap_killswitch_forward') >= 0 ||
 		index(command, 'zarap_prerouting') >= 0)
 		return ${nftCode};
 	return 0;
 }
 `;
-		return runUcodeJson(
-			ucode,
-			`${stubs}\n${body}\nprintf('%J', { health: check_runtime(${enabled ? 'true' : 'false'}, ${waitSeconds}), probes: probes });\n`
-		);
+		const call = restart ? 'restart_xray_checked()' : `check_runtime(${enabled}, ${waitSeconds})`;
+		return runUcodeJson(ucode,
+			`${stubs}\n${body}\nlet health = ${call}; printf('%J', { health: health, probes: probes, sleeps: sleeps });\n`);
 	}
+
+	test('restart ignores the previous Xray and waits for UDP after TCP within one deadline', () => {
+		const ready = runCheck(2, 5, { dns: true, restart: true, oldUntil: 1, udpAt: 4 });
+		assert.equal(ready.health.ok, true);
+		assert.equal(ready.sleeps, 3);
+		const old = runCheck(1, 2, { restart: true, oldUntil: 4 });
+		assert.equal(old.health.ok, false);
+		assert.equal(old.sleeps, 2);
+		const late = runCheck(3, 3, { dns: true, restart: true, udpAt: 5 });
+		assert.equal(late.health.client_dns, false);
+		assert.equal(late.health.ok, false);
+		assert.equal(late.sleeps, 3);
+	});
+
+	test('the same Xray must own the TProxy and DNS sockets', () => {
+		assert.equal(runCheck(1, 0, { dns: true, wrongPid: true }).health.ok, false);
+		assert.equal(runCheck(1, 0, { dns: true, configOk: false }).health.ok, false);
+		assert.equal(runCheck(1, 0, { dns: true, udpAt: 2 }).health.ok, false);
+		assert.equal(runCheck(1, 0, { dns: true }).health.ok, true);
+		assert.equal(runCheck(1, 3, { dns: true, runningAt: 3 }).sleeps, 2);
+	});
 
 	test('waiting finds a listener that is still binding', () => {
 		const result = runCheck(3, 5);

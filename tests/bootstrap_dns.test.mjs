@@ -9,11 +9,11 @@ describe('bootstrap_dns', { skip: !ucode && 'no ucode interpreter available' }, 
 	const constants = liftConstants(source, [
 		'const DNS_UPSTREAM', 'const BOOTSTRAP_TAG',
 		'const BOOTSTRAP_DEFAULT', 'const BOOTSTRAP_SCHEMES',
-		'const TUNNEL_DEFAULT'
+		'const CLIENT_DNS_DEFAULT', 'const TUNNEL_DEFAULT'
 	]);
 	const prelude = `${constants}\n${liftMany(source, [
 		'result_error', 'input_error', 'valid_ipv4', 'parse_resolver',
-		'xray_dns_server', 'parse_bootstrap', 'parse_tunnel_dns'
+		'xray_dns_server', 'parse_bootstrap', 'parse_tunnel_dns', 'parse_full_tunnel_dns'
 	])}`;
 
 	function parse(value) {
@@ -31,6 +31,23 @@ describe('bootstrap_dns', { skip: !ucode && 'no ucode interpreter available' }, 
 			`${prelude}\nlet p = ${fn}(${JSON.stringify(value)});\nprintf('%J', xray_dns_server(p, ${localMode ? 'true' : 'false'}, ${JSON.stringify(tag)}, ${JSON.stringify(domains)}, ${strict ? 'true' : 'false'}));\n`
 		);
 	}
+
+	test('full-tunnel DNS requires TLS, a literal IPv4 and a certificate name', () => {
+		const parseDot = value => runUcodeJson(ucode,
+			`${prelude}\nprintf('%J', parse_full_tunnel_dns(${JSON.stringify(value)}));`);
+		assert.equal(parseDot('').value, 'tls://1.1.1.1:853#one.one.one.one');
+		assert.deepEqual(parseDot(' TLS://9.9.9.9#DNS.Quad9.net '), {
+			ok: true, host: '9.9.9.9', port: 853, name: 'dns.quad9.net',
+			value: 'tls://9.9.9.9:853#dns.quad9.net'
+		});
+		for (const bad of ['local', 'tcp://1.1.1.1', 'udp://1.1.1.1', 'https://1.1.1.1/dns-query',
+			'tls://dns.test#dns.test', 'tls://256.0.0.1#dns.test', 'tls://01.0.0.1#dns.test',
+			'tls://1.1.1.1', 'tls://1.1.1.1:0#dns.test', 'tls://1.1.1.1:65536#dns.test',
+			'tls://1.1.1.1#1.1.1.1', 'tls://1.1.1.1#dns..test', 'tls://1.1.1.1#bad-.test',
+			'tls://1.1.1.1#*.test', 'tls://1.1.1.1#dns.test/abc', 'tls://1.1.1.1#dns.test#x',
+			'tls://1.1.1.1#' + 'a'.repeat(64) + '.test'])
+			assert.equal(parseDot(bad).ok, false, bad);
+	});
 
 	test('an empty setting falls back to the router itself', () => {
 		for (const value of ['', '   ', null]) {

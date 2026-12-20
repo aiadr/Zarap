@@ -39,6 +39,9 @@ const INBOUND_TAG = 'zarap-tproxy';
 // xray резолвит их через то же подключение, куда отправляет трафик.
 const DNS_TAG = 'zarap-dns';
 const DNS_PORT = 5353;
+const CLIENT_DNS_DEFAULT = 'tls://1.1.1.1:853#one.one.one.one';
+const CLIENT_DNS_PORT = 7894;
+const CLIENT_DNS_TAG = 'zarap-client-dns';
 const DNS_OUT_TAG = 'dns-out';
 const DNS_UPSTREAM = '1.1.1.1';
 const BOOTSTRAP_TAG = 'dns_bootstrap';
@@ -53,7 +56,7 @@ const RULESET_INTERVAL_DEFAULT = '1d';
 // the tags Zarap and xray give their own meanings.
 const RESERVED_TAGS = {
 	direct: true, block: true, dns: true, [DNS_OUT_TAG]: true, main: true,
-	[INBOUND_TAG]: true, [DNS_TAG]: true, [BOOTSTRAP_TAG]: true
+	[INBOUND_TAG]: true, [DNS_TAG]: true, [CLIENT_DNS_TAG]: true, [BOOTSTRAP_TAG]: true
 };
 
 function result_error(message, details, kind) {
@@ -580,6 +583,26 @@ function parse_tunnel_dns(value) {
 	return parse_resolver(value, TUNNEL_DEFAULT, false, 'Резолвер через подключение');
 }
 
+// Full-tunnel clients use DNS wire format over TLS. Dial a literal IP so
+// certificate verification never needs a bootstrap DNS request.
+function parse_full_tunnel_dns(value) {
+	let text = lc(trim('' + (value || ''))) || CLIENT_DNS_DEFAULT;
+	let parts = match(text, /^tls:\/\/([0-9.]+)(:[1-9][0-9]{0,4})?#([a-z0-9.-]+)$/);
+	if (!parts || !valid_ipv4(parts[1]) || match(parts[1], /(^|\.)0[0-9]/))
+		return input_error('DNS полного туннеля требует DoT с IPv4 и именем сертификата, например ' + CLIENT_DNS_DEFAULT);
+	let port = parts[2] ? int(substr(parts[2], 1)) : 853;
+	if (port > 65535)
+		return input_error('Порт DoT должен быть от 1 до 65535');
+	let name = parts[3];
+	if (length(name) > 253 || index(name, '.') < 0 || !match(name, /[a-z]/))
+		return input_error('После # укажите доменное имя из сертификата DoT');
+	for (let label in split(name, '.'))
+		if (!match(label, /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/))
+			return input_error('Некорректное имя в сертификате DoT');
+	return { ok: true, host: parts[1], port: port, name: name,
+		value: 'tls://' + parts[1] + ':' + port + '#' + name };
+}
+
 function valid_target(target, tags) {
 	return target == 'direct' || target == 'block' || !!tags[target];
 }
@@ -920,7 +943,35 @@ function rule_jsons(rule, address_of, ruleset_map, skip_assets) {
 	return emitted;
 }
 
-function xray_config(outbounds, rules, final, address_of, rulesets, ruleset_detour, bootstrap, resolve_all, tunnel_dns, skip_assets, ruleset_interval) {
+// True when a rule speaks about part of the traffic rather than all of it. Such
+// a rule can never be the answer to "where does this device go", only to "where
+// does some of it go".
+function conditional_rule(rule) {
+	return !!length(rule.domains || []) || !!length(rule.rule_sets || []) ||
+		!!length(rule.ip_cidr || []) || !!length(rule.ports || []) ||
+		!!(rule.network || '');
+}
+
+// An explicit whole-device rule owns that client's DNS. Earlier destination
+// exceptions still govern connections, but must not select a shared resolver.
+// The first unconditional rule wins even if it is direct or block.
+function client_dns_plan(rules, address_of, include_missing) {
+	let decided = {}, clients = [];
+	for (let rule in rules) {
+		if (conditional_rule(rule))
+			continue;
+		for (let mac in (rule.clients || [])) {
+			if (decided[mac])
+				continue;
+			decided[mac] = true;
+			if (rule.target != 'direct' && rule.target != 'block' && (include_missing || address_of[mac]))
+				push(clients, { mac: mac, ip: address_of[mac], target: rule.target });
+		}
+	}
+	return clients;
+}
+
+function xray_config(outbounds, rules, final, address_of, rulesets, ruleset_detour, bootstrap, resolve_all, tunnel_dns, skip_assets, ruleset_interval, full_tunnel_dns) {
 	let emitted = [], route_rules = [];
 	let wants_direct = false, wants_block = false;
 
@@ -1025,6 +1076,40 @@ function xray_config(outbounds, rules, final, address_of, rulesets, ruleset_deto
 	for (let tag in tunnel_dns_order)
 		push(route_rules, { type: 'field', inboundTag: ['dns_' + tag], outboundTag: tag });
 
+	// Keep the original client address. Never hijack A/AAAA into the shared
+	// DNS module: its cache, domain rules and bootstrap have no client identity.
+	let client_dns = client_dns_plan(rules, address_of || {});
+	let dot = parse_full_tunnel_dns(full_tunnel_dns);
+	let groups = {};
+	for (let client in client_dns) {
+		if (!groups[client.target])
+			groups[client.target] = [];
+		push(groups[client.target], client.ip + '/32');
+	}
+	for (let tag, sources in groups) {
+		let id = CLIENT_DNS_TAG + '-' + tag;
+		push(route_rules, { type: 'field', inboundTag: [CLIENT_DNS_TAG], source: sources, outboundTag: id });
+		// "direct" forwards the original DNS frame for every query type.
+		// Xray dials through this client's VLESS first, then negotiates
+		// TLS with the resolver. No shared DNS module or plaintext fallback.
+		push(emitted, {
+			tag: id, protocol: 'dns',
+			settings: {
+				rewriteNetwork: 'tcp', rewriteAddress: dot.host, rewritePort: dot.port,
+				rules: [ { action: 'direct' } ]
+			},
+			streamSettings: {
+				network: 'tcp', security: 'tls', sockopt: { dialerProxy: tag },
+				tlsSettings: { serverName: dot.name, alpn: ['dot'], fingerprint: 'hellogolang' }
+			}
+		});
+	}
+	if (length(client_dns)) {
+		// During reload, a new lease may reach an old Xray instance.
+		push(route_rules, { type: 'field', inboundTag: [CLIENT_DNS_TAG], outboundTag: 'block' });
+		wants_block = true;
+	}
+
 	let wants_sniff = false;
 	for (let rule in rules) {
 		if (length(rule.domains || []))
@@ -1056,9 +1141,7 @@ function xray_config(outbounds, rules, final, address_of, rulesets, ruleset_deto
 	if (wants_block)
 		push(emitted, { tag: 'block', protocol: 'blackhole', settings: { response: { type: 'none' } } });
 
-	// A/AAAA (qType 1,28) всегда перехватываются во встроенный DNS xray-core;
-	// остальные типы (TXT, MX, SRV, HTTPS/SVCB) уходят через dialerProxy внутрь
-	// выбранного туннеля к tunnel_dns — без ложных NOERROR и без утечки открытого UDP/53.
+	// Только общий DNS от dnsmasq использует встроенный резолвер для A/AAAA.
 	for (let listener in dns_listeners) {
 		let dns_out = {
 			tag: listener.outbound_tag,
@@ -1090,7 +1173,15 @@ function xray_config(outbounds, rules, final, address_of, rulesets, ruleset_deto
 		tproxy.sniffing = { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true };
 
 	let inbounds = [tproxy];
-	for (let listener in dns_listeners)
+	if (length(client_dns))
+		push(inbounds, {
+			tag: CLIENT_DNS_TAG,
+			listen: '0.0.0.0',
+			port: CLIENT_DNS_PORT,
+			protocol: 'dokodemo-door',
+			settings: { address: dot.host, port: dot.port, network: 'tcp,udp' }
+		});
+	for (let listener in dns_listeners) {
 		push(inbounds, {
 			tag: listener.inbound_tag,
 			listen: '127.0.0.1',
@@ -1098,6 +1189,7 @@ function xray_config(outbounds, rules, final, address_of, rulesets, ruleset_deto
 			protocol: 'dokodemo-door',
 			settings: { address: DNS_UPSTREAM, port: 53, network: 'tcp,udp' }
 		});
+	}
 
 	let config = {
 		log: { loglevel: 'warning' },
@@ -1255,15 +1347,45 @@ function lan_device() {
 // The redirect itself is the part tied to the master switch: pointing traffic
 // at a port nothing listens on would swallow it silently, so switching Zarap
 // off drops the rule and the LAN forwards normally again.
-function nft_config(guarded_ips, lan, proxying) {
+function nft_config(guarded_ips, lan, proxying, client_dns) {
 	let direct = direct_networks();
 	let text = '# Generated by Zarap. Manual changes will be overwritten.\n';
 
 	text += nft_set('zarap_guarded_v4', 'ipv4_addr', '', guarded_ips);
 	text += nft_set('zarap_direct_v4', 'ipv4_addr', 'interval', direct.v4);
 	text += nft_set('zarap_direct_v6', 'ipv6_addr', 'interval', direct.v6);
+	// Bypass TProxy at mangle, redirect at dstnat, check the result after
+	// dstnat. NAT priorities order NAT rules, not the kernel's DNAT hook.
+	// Anonymous sets are replaced with the chain on every fw4 reload.
+	let from_lan = 'iifname "' + lan + '" ';
+	let dns = 'meta l4proto { tcp, udp } th dport 53 ';
+	let pairs = [], ips = [], macs = [];
+	for (let client in (client_dns || [])) {
+		push(pairs, client.ip + ' . ' + client.mac);
+		push(ips, client.ip);
+		push(macs, client.mac);
+	}
+	let matched = from_lan + 'ip saddr . ether saddr { ' + join(', ', pairs) + ' } ';
+	if (proxying && length(pairs)) {
+		text += 'chain zarap_dns_redirect {\n';
+		text += '\ttype nat hook prerouting priority dstnat - 5; policy accept;\n';
+		text += '\t' + matched + dns + 'redirect to :' + CLIENT_DNS_PORT + '\n';
+		text += '}\n\nchain zarap_dns_guard {\n';
+		text += '\ttype filter hook prerouting priority dstnat + 5; policy accept;\n';
+		// In particular, existing non-DNAT conntrack entries skip nat chains.
+		text += '\t' + matched + dns + 'drop\n';
+		text += '}\n\n';
+	}
 	text += 'chain zarap_prerouting {\n';
 	text += '\ttype filter hook prerouting priority mangle; policy accept;\n';
+	if (length(pairs)) {
+		if (proxying)
+			text += '\t' + matched + dns + 'return\n';
+		// Reject mismatched leases and proxy-off DNS before the LAN bypass.
+		// The MAC guard also catches IPv6/link-local DNS.
+		text += '\t' + from_lan + 'ether saddr { ' + join(', ', macs) + ' } ' + dns + 'drop\n';
+		text += '\t' + from_lan + 'ip saddr { ' + join(', ', ips) + ' } ' + dns + 'drop\n';
+	}
 	// Keeps the router itself, traffic between LAN subnets, multicast and
 	// broadcast out of the capture. Without it dnsmasq's own port goes to TProxy.
 	text += '\tiifname "' + lan + '" ip daddr @zarap_direct_v4 return\n';
@@ -1282,6 +1404,12 @@ function nft_config(guarded_ips, lan, proxying) {
 	text += '}\n\n';
 	text += 'chain zarap_protect_tproxy {\n';
 	text += '\ttype filter hook input priority filter - 10; policy accept;\n';
+	if (length(pairs)) {
+		let socket = 'meta l4proto { tcp, udp } th dport ' + CLIENT_DNS_PORT + ' ';
+		if (proxying)
+			text += '\t' + matched + socket + 'ct status dnat ct original proto-dst 53 return\n';
+		text += '\t' + socket + 'meta mark != ' + MARK + ' drop\n';
+	}
 	text += '\tmeta l4proto { tcp, udp } th dport ' + CAPTURE_PORT + ' meta mark != ' + MARK + ' drop\n';
 	text += '}\n';
 	return text;
@@ -1541,7 +1669,7 @@ function configure_dnsmasq(uci, rules, enabled, resolve_all) {
 		uci.delete('zarap', 'main', 'managed_dns_servers');
 }
 
-function configure_uci(uci, outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns) {
+function configure_uci(uci, outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, full_tunnel_dns) {
 	uci.load('zarap');
 	uci.set('zarap', 'main', 'zarap');
 	uci.set('zarap', 'main', 'final', final);
@@ -1549,6 +1677,7 @@ function configure_uci(uci, outbounds, rules, final, enabled, clients, rulesets,
 	uci.set('zarap', 'main', 'ruleset_interval', ruleset_interval || 'off');
 	uci.set('zarap', 'main', 'bootstrap_dns', bootstrap || BOOTSTRAP_DEFAULT);
 	uci.set('zarap', 'main', 'tunnel_dns', tunnel_dns || TUNNEL_DEFAULT);
+	uci.set('zarap', 'main', 'full_tunnel_dns', full_tunnel_dns || CLIENT_DNS_DEFAULT);
 
 	// The whole set is rewritten on every apply, which is also what makes the
 	// order of the rule sections the order of the rules.
@@ -1660,7 +1789,7 @@ function cleanup_uci_candidate() {
 	}
 }
 
-function prepare_uci_candidate(outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns) {
+function prepare_uci_candidate(outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, full_tunnel_dns) {
 	mkdir(UCI_CANDIDATE);
 	chmod(UCI_CANDIDATE, 0700);
 	mkdir(UCI_CANDIDATE_DELTA);
@@ -1676,7 +1805,7 @@ function prepare_uci_candidate(outbounds, rules, final, enabled, clients, rulese
 	}
 
 	let candidate = cursor(UCI_CANDIDATE, UCI_CANDIDATE_DELTA);
-	if (!configure_uci(candidate, outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns)) {
+	if (!configure_uci(candidate, outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, full_tunnel_dns)) {
 		cleanup_uci_candidate();
 		return result_error('Не удалось сформировать временный UCI-кандидат', '', 'startup_error');
 	}
@@ -1793,6 +1922,12 @@ function saved_tunnel_dns() {
 	return trim('' + (uci.get('zarap', 'main', 'tunnel_dns') || '')) || TUNNEL_DEFAULT;
 }
 
+function saved_full_tunnel_dns() {
+	let uci = cursor();
+	uci.load('zarap');
+	return trim('' + (uci.get('zarap', 'main', 'full_tunnel_dns') || '')) || CLIENT_DNS_DEFAULT;
+}
+
 function saved_resolve_all() {
 	let uci = cursor();
 	uci.load('zarap');
@@ -1820,15 +1955,6 @@ function lease_addresses() {
 	for (let mac, lease in leases.by_mac)
 		address_of[mac] = lease.ip;
 	return address_of;
-}
-
-// True when a rule speaks about part of the traffic rather than all of it. Such
-// a rule can never be the answer to "where does this device go", only to "where
-// does some of it go".
-function conditional_rule(rule) {
-	return !!length(rule.domains || []) || !!length(rule.rule_sets || []) ||
-		!!length(rule.ip_cidr || []) || !!length(rule.ports || []) ||
-		!!(rule.network || '');
 }
 
 // Where a device's traffic goes, in two parts, because one value would be a
@@ -1876,40 +2002,155 @@ function outbound_link(outbound) {
 		(outbound.flow ? '&flow=' + outbound.flow : '');
 }
 
-function tproxy_listening() {
-	let listeners = capture('/usr/sbin/ss -H -lntup sport = :7893').output;
-	return !!(listeners && index(lc(listeners), 'xray') >= 0);
+function tproxy_pid() {
+	let sockets = capture('/usr/sbin/ss -H -lntup sport = :' + CAPTURE_PORT);
+	let owner = match(sockets.output, /"xray",pid=([0-9]+)/);
+	return sockets.code == 0 && owner ? owner[1] : null;
 }
 
-// procd returns from a restart once it has signalled the service, not once the
-// service is ready, and xray needs a moment to bind. Checking straight away
-// failed a working configuration and rolled it back, so callers that have just
-// started the service wait a little for the port.
-function check_runtime(enabled, wait_seconds) {
-	// The kill switch holds whether or not the proxy is running, so its state
-	// has to be reported truthfully even with Zarap switched off. Reporting a
-	// blanket false here made the page claim the rules were gone while they
-	// were still blocking the selected devices.
+function client_dns_listening(pid) {
+	let sockets = capture('/usr/sbin/ss -H -lntup sport = :' + CLIENT_DNS_PORT);
+	if (sockets.code != 0)
+		return false;
+	let tcp = false, udp = false;
+	for (let line in split(sockets.output, '\n')) {
+		if (index(line, '"xray",pid=' + pid + ',') < 0)
+			continue;
+		if (match(trim(line), /^tcp\s/)) tcp = true;
+		if (match(trim(line), /^udp\s/)) udp = true;
+	}
+	return tcp && udp;
+}
+
+// nft may print singleton sets without braces and reorder their elements.
+// Keep concatenated IP . MAC entries intact and compare whole tokens.
+function dns_rule_members(chain, field, verdict) {
+	let members = {};
+	for (let line in split(lc(chain), '\n')) {
+		let start = index(line, field + ' ');
+		let end = index(line, ' meta l4proto ');
+		if (start < 0 || end <= start || index(line, ' th dport 53 ' + verdict) < 0)
+			continue;
+		start += length(field) + 1;
+		let values = replace(substr(line, start, end - start), /[{}]/g, '');
+		for (let item in split(values, ','))
+			members[trim(item)] = true;
+	}
+	return members;
+}
+
+function client_dns_firewall(enabled, clients) {
+	let cmd = '/usr/sbin/nft -n list chain inet fw4 zarap_';
+	let pre = capture(cmd + 'prerouting');
+	if (pre.code != 0)
+		return false;
+	let macs = dns_rule_members(pre.output, 'ether saddr', 'drop');
+	let ips = dns_rule_members(pre.output, 'ip saddr', 'drop');
+	let field = 'ip saddr . ether saddr';
+	let bypass = dns_rule_members(pre.output, field, 'return');
+	for (let client in clients)
+		if (!client.ip || !ips[client.ip] || !macs[lc(client.mac)])
+			return false;
+	let redirect = capture(cmd + 'dns_redirect 2>/dev/null');
+	if (!enabled)
+		return redirect.code != 0 && index(pre.output, ' th dport 53 return') < 0;
+
+	let guard = capture(cmd + 'dns_guard');
+	if (redirect.code != 0 || guard.code != 0)
+		return false;
+	let redirected = dns_rule_members(redirect.output, field, 'redirect to :' + CLIENT_DNS_PORT);
+	let dropped = dns_rule_members(guard.output, field, 'drop');
+	for (let client in clients) {
+		let pair = client.ip + ' . ' + lc(client.mac);
+		if (!bypass[pair] || !redirected[pair] || !dropped[pair])
+			return false;
+	}
+	return true;
+}
+
+// Saved files survive upgrades. Verify the complete client mapping, including
+// the terminal block, before declaring an old configuration protected.
+function client_dot_configured(clients, value) {
+	let dot = parse_full_tunnel_dns(value);
+	if (!dot.ok)
+		return false;
+	try {
+		let config = json(readfile(CONFIG));
+		let expected = {}, valid = {}, via_vless = {};
+		for (let client in clients)
+			expected[client.ip + '/32'] = CLIENT_DNS_TAG + '-' + client.target;
+		for (let out in config.outbounds) {
+			if (out.protocol == 'vless')
+				via_vless[out.tag] = true;
+			let stream = out.streamSettings;
+			let via = stream?.sockopt?.dialerProxy;
+			let rules = out.settings?.rules;
+			if (out.protocol == 'dns' && via && out.tag == CLIENT_DNS_TAG + '-' + via &&
+				out.settings.rewriteNetwork == 'tcp' && out.settings.rewriteAddress == dot.host &&
+				out.settings.rewritePort == dot.port && stream.security == 'tls' &&
+				stream.tlsSettings?.serverName == dot.name && !stream.tlsSettings.allowInsecure &&
+				length(rules || []) == 1 && rules[0].action == 'direct' && length(keys(rules[0])) == 1)
+				valid[out.tag] = via;
+		}
+		for (let rule in config.routing.rules) {
+			if (index(rule.inboundTag || [], CLIENT_DNS_TAG) < 0)
+				continue;
+			if (!rule.source)
+				return rule.outboundTag == 'block' && !length(keys(expected)) && length(keys(rule)) == 3;
+			if (length(keys(rule)) != 4 || !via_vless[valid[rule.outboundTag]])
+				return false;
+			for (let source in rule.source) {
+				if (expected[source] != rule.outboundTag)
+					return false;
+				delete expected[source];
+			}
+		}
+	}
+	catch (e) {
+		return false;
+	}
+	return false;
+}
+
+function check_runtime(enabled, wait_seconds, previous_pid) {
 	let firewall = system('/usr/sbin/nft list chain inet fw4 zarap_killswitch_forward >/dev/null 2>&1') == 0 &&
 		system('/usr/sbin/nft list chain inet fw4 zarap_prerouting >/dev/null 2>&1') == 0;
+	let clients = client_dns_plan(saved_rules(), lease_addresses(), true);
+	let needs_dns = length(clients) > 0;
+	let dns_config = !needs_dns || (client_dns_firewall(enabled, clients) &&
+		(!enabled || client_dot_configured(clients, saved_full_tunnel_dns())));
 	if (!enabled)
-		return { ok: true, running: false, listener: false, firewall: firewall, routing: false };
+		return { ok: dns_config, running: false, listener: false, firewall: firewall, routing: false, client_dns: dns_config };
 
-	let running = system(['/etc/init.d/xray', 'running']) == 0;
-	let listener = tproxy_listening();
-	for (let waited = 0; !listener && waited < (wait_seconds || 0); waited++) {
+	// procd can return while the old process still owns both ports. One
+	// deadline covers the service and all sockets of the replacement process.
+	let running, listener, dns_ready;
+	for (let waited = 0; ; waited++) {
+		running = system(['/etc/init.d/xray', 'running']) == 0;
+		let pid = tproxy_pid();
+		listener = !!pid && pid != previous_pid;
+		dns_ready = !needs_dns || (listener && client_dns_listening(pid));
+		if ((running && listener && dns_ready) || waited >= (wait_seconds || 0))
+			break;
 		system(['/bin/sleep', '1']);
-		listener = tproxy_listening();
 	}
 	let rule = system('/sbin/ip -4 rule show | grep -q "fwmark 0x5a52.*lookup 2022"') == 0;
 	let route = system('/sbin/ip -4 route show table 2022 | grep -Eq "^local (default|0.0.0.0/0) dev lo"') == 0;
 	return {
-		ok: running && listener && firewall && rule && route,
+		ok: running && listener && firewall && rule && route && dns_config && dns_ready,
 		running: running,
-		listener: !!listener,
+		listener: listener,
 		firewall: firewall,
+		client_dns: dns_config && dns_ready,
 		routing: rule && route
 	};
+}
+
+function restart_xray_checked() {
+	let previous = tproxy_pid();
+	if (system(['/etc/init.d/xray', 'restart']) != 0)
+		return { ok: false, running: false };
+	return check_runtime(true, LISTENER_WAIT, previous);
 }
 
 // Что журнал говорит о последних соединениях — за один проход. Отдельно от
@@ -2345,7 +2586,7 @@ function discard_downloads(created) {
 		unlink(ASSETS_DIR + '/' + file);
 }
 
-function validate_candidate(outbounds, rules, final, clients, proxying, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, dry_run) {
+function validate_candidate(outbounds, rules, final, clients, proxying, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, dry_run, full_tunnel_dns) {
 	let lan = lan_device();
 	// A redirect without an interface condition would capture traffic arriving
 	// from the WAN, so an unanswered ubus has to fail the apply outright.
@@ -2374,8 +2615,17 @@ function validate_candidate(outbounds, rules, final, clients, proxying, rulesets
 
 	mkdir('/etc/zarap');
 	chmod('/etc/zarap', 0700);
-	let xray = sprintf('%J', xray_config(outbounds, rules, final, address_of, rulesets, ruleset_detour, bootstrap, resolve_all, tunnel_dns, skip_assets, ruleset_interval)) + '\n';
-	let nft = nft_config(guarded, lan, proxying);
+	let xray = sprintf('%J', xray_config(outbounds, rules, final, address_of, rulesets, ruleset_detour, bootstrap, resolve_all, tunnel_dns, skip_assets, ruleset_interval, full_tunnel_dns)) + '\n';
+	let client_dns = client_dns_plan(rules, address_of);
+	if (proxying && length(client_dns)) {
+		let sockets = capture('/usr/sbin/ss -H -lntup sport = :' + CLIENT_DNS_PORT);
+		if (sockets.code != 0)
+			return result_error('Не удалось проверить порт защищённого DNS ' + CLIENT_DNS_PORT);
+		for (let line in split(sockets.output, '\n'))
+			if (trim(line) && (index(line, '"xray"') < 0 || !length(saved_outbounds())))
+				return result_error('Порт защищённого DNS ' + CLIENT_DNS_PORT + ' уже занят');
+	}
+	let nft = nft_config(guarded, lan, proxying, client_dns);
 	let config_written = writefile(CONFIG_TMP, xray);
 	let nft_written = writefile(NFT_TMP, nft);
 	if (config_written == null || nft_written == null) {
@@ -2551,6 +2801,9 @@ function validate_request(args, enabled) {
 	let tunnel_result = parse_tunnel_dns(args?.tunnel_dns);
 	if (!tunnel_result.ok)
 		return tunnel_result;
+	let dot = parse_full_tunnel_dns(args?.full_tunnel_dns);
+	if (!dot.ok)
+		return dot;
 	let resolve_all = !!args?.resolve_all;
 	// `local` читает /etc/resolv.conf, а он указывает на dnsmasq, который в этом
 	// режиме шлёт всё нам же. Петля, и притом на весь домашний DNS сразу —
@@ -2600,7 +2853,7 @@ function validate_request(args, enabled) {
 		clients: client_result.clients, rulesets: ruleset_result.rulesets,
 		ruleset_detour: detour_result.detour, ruleset_interval: interval_result.interval,
 		bootstrap_dns: bootstrap_result.value,
-		resolve_all: resolve_all, tunnel_dns: tunnel_result.value };
+		resolve_all: resolve_all, tunnel_dns: tunnel_result.value, full_tunnel_dns: dot.value };
 }
 
 // До первого успешного скачивания .dat-файлов запуск зависит от доступности
@@ -2632,13 +2885,13 @@ function apply_candidate(request, enabled, created) {
 	let candidate = validate_candidate(request.outbounds, request.rules, request.final,
 		request.clients, enabled, request.rulesets, request.ruleset_detour,
 		request.ruleset_interval, request.bootstrap_dns,
-		enabled && request.resolve_all, request.tunnel_dns, !enabled);
+		enabled && request.resolve_all, request.tunnel_dns, !enabled, request.full_tunnel_dns);
 	if (!candidate.ok)
 		return candidate;
 	let uci_candidate = prepare_uci_candidate(request.outbounds, request.rules,
 		request.final, enabled, request.clients, request.rulesets,
 		request.ruleset_detour, request.ruleset_interval, request.bootstrap_dns,
-		request.resolve_all, request.tunnel_dns);
+		request.resolve_all, request.tunnel_dns, request.full_tunnel_dns);
 	if (!uci_candidate.ok) {
 		unlink(CONFIG_TMP); unlink(NFT_TMP); unlink(NFT_CHECK);
 		return uci_candidate;
@@ -2689,24 +2942,19 @@ function apply_candidate(request, enabled, created) {
 			synced.output, 'startup_error');
 	}
 
-	let service_code;
+	let health;
 	if (enabled) {
-		service_code = system(['/etc/init.d/zarap', 'restart']);
-		if (service_code == 0)
-			service_code = system(['/etc/init.d/xray', 'restart']);
+		health = system(['/etc/init.d/zarap', 'restart']) == 0 ? restart_xray_checked() : { ok: false };
 	}
 	else {
 		system(['/etc/init.d/xray', 'stop']);
-		service_code = system(['/etc/init.d/zarap', 'stop']);
+		health = system(['/etc/init.d/zarap', 'stop']) == 0 ? check_runtime(false) : { ok: false };
 	}
-	if (service_code != 0) {
+	if (health.client_dns === false && (!enabled || health.listener)) {
 		let restored = rollback(backups);
-		return result_error(restored ? 'Не удалось запустить Zarap; восстановлена предыдущая конфигурация' :
-			'Критическая ошибка запуска и rollback; kill switch оставлен активным',
-			startup_hint(request.rulesets), 'startup_error');
+		return result_error(restored ? 'Не удалось включить защиту DNS устройств. Изменения отменены' :
+			'Ошибка защиты DNS и отката. Проверьте правила firewall и Xray', '', 'startup_error');
 	}
-
-	let health = check_runtime(enabled, LISTENER_WAIT);
 	if (!health.ok) {
 		let restored = rollback(backups);
 		let details = sprintf('%J', health);
@@ -2946,6 +3194,10 @@ function status(include_macs) {
 		state = 'compatibility_error';
 		message = 'Установленный xray-core не принимает текущую конфигурацию';
 	}
+	else if (!health.client_dns && (!enabled || health.listener)) {
+		state = 'startup_error';
+		message = 'Защита DNS для устройств с полным туннелем не подтверждена. Проверьте адреса DHCP, нажмите «Сохранить и применить» и проверьте состояние ещё раз.';
+	}
 	else if (enabled && !health.ok) {
 		state = 'startup_error';
 		message = 'Процесс, TProxy, nftables или policy routing не прошли проверку';
@@ -3035,6 +3287,7 @@ function status(include_macs) {
 		bootstrap_dns: saved_bootstrap(),
 		resolve_all: saved_resolve_all(),
 		tunnel_dns: saved_tunnel_dns(),
+		full_tunnel_dns: saved_full_tunnel_dns(),
 		cache: cache_state(),
 		// Сколько имён резолвится через прокси. Ноль означает, что доменные
 		// правила работают только против DPI: подменённый DNS они не обходят.
@@ -3101,16 +3354,14 @@ function refresh_rulesets() {
 		return { ok: true, restarted: false, cache: cache_state() };
 	}
 
-	let code = system(['/etc/init.d/xray', 'restart']);
-	let health = code == 0 ? check_runtime(true, LISTENER_WAIT) : { ok: false };
-	if (code == 0 && health.ok) {
+	let health = restart_xray_checked();
+	if (health.ok) {
 		clear_assets_backup();
 		return { ok: true, restarted: true, cache: cache_state(), health: health };
 	}
 
 	let restored = restore_assets(backed.files);
-	let back = system(['/etc/init.d/xray', 'restart']) == 0 &&
-		check_runtime(true, LISTENER_WAIT).ok;
+	let back = restart_xray_checked().ok;
 	let details = startup_hint(rulesets) + '\n' + sprintf('%J', health);
 	if (back)
 		return result_error(restored ?
@@ -3248,14 +3499,14 @@ function update_component(name) {
 	}
 
 	if (current.enabled) {
-		if (system(['/etc/init.d/zarap', 'restart']) != 0 || system(['/etc/init.d/xray', 'restart']) != 0) {
+		if (system(['/etc/init.d/zarap', 'restart']) != 0) {
 			restore_update_files(backups, true);
 			return result_error('Пакет обновлён, но сервис не запустился; файлы восстановлены, kill switch активен', '', 'startup_error');
 		}
-		let health = check_runtime(true, LISTENER_WAIT);
+		let health = restart_xray_checked();
 		if (!health.ok) {
 			restore_update_files(backups, true);
-			return result_error('После обновления не прошла проверка процесса, TProxy, nftables или маршрутизации; файлы восстановлены', sprintf('%J', health), 'startup_error');
+			return result_error('После обновления не прошла проверка процесса, TProxy, DNS, nftables или маршрутизации; файлы восстановлены', sprintf('%J', health), 'startup_error');
 		}
 	}
 
@@ -3276,7 +3527,7 @@ const methods = {
 	},
 	validate: {
 		args: { outbounds: [], rules: [], rulesets: [], ruleset_detour: '', ruleset_interval: '',
-			bootstrap_dns: '', resolve_all: true, tunnel_dns: '', clients: [], final: '' },
+			bootstrap_dns: '', resolve_all: true, tunnel_dns: '', full_tunnel_dns: '', clients: [], final: '' },
 		call: function(request) {
 			let checked = validate_request(request.args || {}, true);
 			if (!checked.ok) return checked;
@@ -3285,12 +3536,12 @@ const methods = {
 			let candidate = validate_candidate(checked.outbounds, checked.rules,
 				checked.final, checked.clients, true, checked.rulesets,
 				checked.ruleset_detour, checked.ruleset_interval, checked.bootstrap_dns,
-				checked.resolve_all, checked.tunnel_dns, true);
+				checked.resolve_all, checked.tunnel_dns, true, checked.full_tunnel_dns);
 			if (!candidate.ok) return candidate;
 			let uci_candidate = prepare_uci_candidate(checked.outbounds, checked.rules,
 				checked.final, true, checked.clients, checked.rulesets,
 				checked.ruleset_detour, checked.ruleset_interval, checked.bootstrap_dns,
-				checked.resolve_all, checked.tunnel_dns);
+				checked.resolve_all, checked.tunnel_dns, checked.full_tunnel_dns);
 			unlink(CONFIG_TMP); unlink(NFT_TMP); unlink(NFT_CHECK); cleanup_uci_candidate();
 			if (!uci_candidate.ok) return uci_candidate;
 			return {
@@ -3305,7 +3556,7 @@ const methods = {
 	},
 	apply: {
 		args: { enabled: true, outbounds: [], rules: [], rulesets: [], ruleset_detour: '',
-			ruleset_interval: '', bootstrap_dns: '', resolve_all: true, tunnel_dns: '',
+			ruleset_interval: '', bootstrap_dns: '', resolve_all: true, tunnel_dns: '', full_tunnel_dns: '',
 			clients: [], final: '' },
 		call: function(request) {
 			let lock = acquire_lock();
@@ -3320,11 +3571,9 @@ const methods = {
 	restart: {
 		call: function() {
 			let code = system(['/etc/init.d/zarap', 'restart']);
-			if (code == 0)
-				code = system(['/etc/init.d/xray', 'restart']);
-			let health = code == 0 ? check_runtime(true, LISTENER_WAIT) : { ok: false };
-			return code == 0 && health.ok ? { ok: true, health: health } :
-				result_error('После перезапуска не прошла проверка процесса, TProxy, nftables или маршрутизации', sprintf('%J', health), 'startup_error');
+			let health = code == 0 ? restart_xray_checked() : { ok: false };
+			return health.ok ? { ok: true, health: health } :
+				result_error('После перезапуска не прошла проверка процесса, TProxy, DNS, nftables или маршрутизации', sprintf('%J', health), 'startup_error');
 		}
 	},
 	stop: {
