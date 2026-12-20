@@ -91,6 +91,26 @@ function release_lock(fd) {
 	fd.close();
 }
 
+// Hold the same advisory lock across preparation, activation and rollback.
+// Returning from a handler early must not leave the rpcd worker locked.
+function locked(handler) {
+	return function(request) {
+		let lock = acquire_lock();
+		if (!lock)
+			return result_error('Другая операция Zarap уже выполняется');
+		let result;
+		try {
+			result = handler(request);
+		}
+		catch (e) {
+			release_lock(lock);
+			die(e);
+		}
+		release_lock(lock);
+		return result;
+	};
+}
+
 function normalize_mac(value) {
 	let mac = uc(trim('' + (value || '')));
 	return match(mac, /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) ? mac : null;
@@ -3557,7 +3577,7 @@ const methods = {
 	validate: {
 		args: { outbounds: [], rules: [], rulesets: [], ruleset_detour: '', ruleset_interval: '',
 			bootstrap_dns: '', resolve_all: true, tunnel_dns: '', full_tunnel_dns: '', clients: [], final: '' },
-		call: function(request) {
+		call: locked(function(request) {
 			let checked = validate_request(request.args || {}, true);
 			if (!checked.ok) return checked;
 			let conflict = resource_conflict();
@@ -3581,82 +3601,64 @@ const methods = {
 				clients: length(checked.clients),
 				capture: candidate.lan
 			};
-		}
+		})
 	},
 	apply: {
 		args: { enabled: true, outbounds: [], rules: [], rulesets: [], ruleset_detour: '',
 			ruleset_interval: '', bootstrap_dns: '', resolve_all: true, tunnel_dns: '', full_tunnel_dns: '',
 			clients: [], final: '' },
-		call: function(request) {
-			let lock = acquire_lock();
-			if (!lock) return result_error('Другая операция Zarap уже выполняется');
+		call: locked(function(request) {
 			let result = apply_configuration(request.args || {});
 			if (result.ok)
 				system(['/usr/bin/logger', '-t', 'zarap', 'xray geodata verified']);
-			release_lock(lock);
 			return result;
-		}
+		})
 	},
 	restart: {
-		call: function() {
+		call: locked(function() {
 			let code = system(['/etc/init.d/zarap', 'restart']);
 			let health = code == 0 ? restart_xray_checked() : { ok: false };
 			return health.ok ? { ok: true, health: health } :
 				result_error('После перезапуска не прошла проверка процесса, TProxy, DNS, nftables или маршрутизации', sprintf('%J', health), 'startup_error');
-		}
+		})
 	},
 	stop: {
-		call: function() {
+		call: locked(function() {
 			let code = system(['/etc/init.d/xray', 'stop']);
 			let firewall = system('/usr/sbin/nft list chain inet fw4 zarap_killswitch_forward >/dev/null 2>&1') == 0;
 			return code == 0 && firewall ? { ok: true, kill_switch: true } :
 				result_error('Не удалось безопасно остановить xray с активным kill switch', '', 'startup_error');
-		}
+		})
 	},
 	logs: { call: function() { return logs(); } },
 	inspect_ruleset: {
 		args: { url: '', kind: '', outbounds: [], ruleset_detour: '', bootstrap_dns: '' },
-		call: function(request) {
-			let lock = acquire_lock();
-			if (!lock) return result_error('Другая операция Zarap уже выполняется');
-			let result = inspect_ruleset(request.args || {});
-			release_lock(lock);
-			return result;
-		}
+		call: locked(function(request) {
+			return inspect_ruleset(request.args || {});
+		})
 	},
 	refresh_rulesets: {
-		call: function() {
-			let lock = acquire_lock();
-			if (!lock) return result_error('Другая операция Zarap уже выполняется');
+		call: locked(function() {
 			let result = refresh_rulesets();
 			if (result.ok)
 				system(['/usr/bin/logger', '-t', 'zarap', 'xray geodata verified']);
-			release_lock(lock);
 			return result;
-		}
+		})
 	},
 	updates: {
 		args: { refresh: true },
 		call: function(request) {
 			let refresh = !!request.args?.refresh;
 			if (!refresh) return updates(false);
-			let lock = acquire_lock();
-			if (!lock) return result_error('Другая операция Zarap уже выполняется');
-			let result = updates(true);
-			release_lock(lock);
-			return result;
+			return locked(function() { return updates(true); })();
 		}
 	},
 	update_component: {
 		args: { name: '' },
-		call: function(request) {
+		call: locked(function(request) {
 			let name = request.args?.name || '';
-			let lock = acquire_lock();
-			if (!lock) return result_error('Другая операция Zarap уже выполняется');
-			let result = update_component(name);
-			release_lock(lock);
-			return result;
-		}
+			return update_component(name);
+		})
 	}
 };
 
