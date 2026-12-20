@@ -49,13 +49,13 @@ function resolveNft() {
 const ucode = findUcode();
 const nftInfo = ucode ? resolveNft() : { skip: 'no ucode interpreter available' };
 
-describe('nft_rules', { skip: nftInfo.skip }, () => {
+describe('nft_rules', { skip: !ucode && 'no ucode interpreter available' }, () => {
 	const source = readBackend();
-	const constants = liftConstants(source, ['const CAPTURE_PORT', 'const MARK ']);
+	const constants = liftConstants(source, ['const CAPTURE_PORT', 'const MARK ', 'const CLIENT_DNS_PORT']);
 	const prelude = `${UBUS_STUB}${constants}\n${liftMany(source, [
 		'valid_ipv4', 'network_v4', 'v4_covered', 'nft_set', 'direct_networks', 'nft_config'
 	])}`;
-	const [nftBin, ...nftPrefix] = nftInfo.cmd;
+	const [nftBin, ...nftPrefix] = nftInfo.cmd || [];
 
 	function runNft(args) {
 		return execQuiet(nftBin, [...nftPrefix, ...args]);
@@ -72,25 +72,54 @@ describe('nft_rules', { skip: nftInfo.skip }, () => {
 		}
 	}
 
-	function generate(guarded = GUARDED, proxying = 'true', lan = LAN) {
-		return runUcode(ucode, `${prelude}\nprint(nft_config(${guarded}, ${lan}, ${proxying}));\n`);
+	function generate(guarded = GUARDED, proxying = 'true', lan = LAN, dns = []) {
+		return runUcode(ucode, `${prelude}\nprint(nft_config(${guarded}, ${lan}, ${proxying}, ${JSON.stringify(dns)}));\n`);
 	}
+
+	const dnsClients = [
+		{ ip: '192.168.10.167', mac: '00:11:22:33:44:55' },
+		{ ip: '192.168.10.42', mac: '10:20:30:40:50:60' }
+	];
+
+	test('client DNS skips TProxy and must be redirected or dropped, including when disabled', () => {
+		for (const enabled of [true, false]) {
+			const rules = generate(GUARDED, String(enabled), LAN, dnsClients);
+			assert.equal(rules.includes('redirect to :7894'), enabled);
+			assert.equal(rules.includes('priority dstnat - 5'), enabled);
+			assert.equal(rules.includes('priority dstnat + 5'), enabled);
+			assert.equal(rules.includes('ct status dnat ct original proto-dst 53 return'), enabled);
+			assert.match(rules, /th dport 7894 meta mark != 0x5a52 drop/);
+			assert.match(rules, /ether saddr .*th dport 53 drop/);
+			assert.match(rules, /ip saddr .*th dport 53 drop/);
+			assert.ok(rules.indexOf('th dport 53 drop') < rules.indexOf('ip daddr @zarap_direct_v4 return'));
+		}
+		assert.ok(!generate().includes('7894'));
+	});
 
 	function check(ruleset) {
 		return runNftFile(`table inet zarap_check {\n${ruleset}}\n`, ['-c']);
 	}
 
-	test('nftables accepts the generated ruleset', () => {
+	test('nftables accepts DNS redirect and fail-closed rules', { skip: nftInfo.skip }, () => {
+		for (const enabled of [true, false]) {
+			const done = check(generate(GUARDED, String(enabled), LAN, dnsClients));
+			assert.equal(done.status, 0, done.stderr);
+		}
+	});
+
+	test('nftables accepts the generated ruleset', { skip: nftInfo.skip }, () => {
+		const off = check(generate(GUARDED, 'false'));
+		assert.equal(off.status, 0, off.stderr);
 		const done = check(generate());
 		assert.equal(done.status, 0, done.stderr);
 	});
 
-	test('nftables accepts a ruleset with no guarded devices', () => {
+	test('nftables accepts a ruleset with no guarded devices', { skip: nftInfo.skip }, () => {
 		const done = check(generate('[]'));
 		assert.equal(done.status, 0, done.stderr);
 	});
 
-	test('a set declaration does not clear an existing set', () => {
+	test('a set declaration does not clear an existing set', { skip: nftInfo.skip }, () => {
 		const table = ['inet', 'zarap_selftest'];
 		const populated =
 			'table inet zarap_selftest {\n\tset clients {\n' +
@@ -119,7 +148,7 @@ describe('nft_rules', { skip: nftInfo.skip }, () => {
 		}
 	});
 
-	test('the sync script is a valid nft transaction', () => {
+	test('the sync script is a valid nft transaction', { skip: nftInfo.skip }, () => {
 		const stubs = `${UBUS_STUB}
 let captured = '';
 function writefile(path, text) { captured = text; return length(text); }
@@ -173,7 +202,6 @@ const NFT_SYNC = '/tmp/zarap-nft-sync.conf';
 		assert.ok(!ruleset.includes('meta mark set'));
 		assert.ok(ruleset.includes('ip saddr @zarap_guarded_v4 reject'));
 		assert.ok(ruleset.includes('192.168.10.167'));
-		assert.equal(check(ruleset).status, 0);
 	});
 
 	test('capture does not depend on the guarded devices', () => {

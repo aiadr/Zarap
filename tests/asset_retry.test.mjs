@@ -49,7 +49,7 @@ function validate_candidate() {
 		writefile(CONFIG_TMP, '{}');
 		writefile(NFT_TMP, '');
 	}
-	return { ok:readfile(ASSETS_DIR + '/one.dat') == 'valid', kind:'invalid' };
+	return { ok:readfile(ASSETS_DIR + '/one.dat') == 'valid', kind:'invalid', client_dns:1 };
 }
 let rollbacks = 0;
 function prepare_uci_candidate() { return { ok:stage != 3, kind:'prepare_failed' }; }
@@ -58,11 +58,12 @@ function sync_live_sets() { return { ok:true }; }
 function live_clients_match() { return true; }
 function rollback() { rollbacks++; return true; }
 function check_runtime() { return { ok:stage != 6 }; }
+function client_dns_ready() { return stage != 7; }
 function cleanup_stale_assets() {}
 function clear_assets_backup() {}
 ${source}
 let states = [];
-for (stage = 1; stage <= 7; stage++) {
+for (stage = 1; stage <= 8; stage++) {
 	let result = apply_configuration({ enabled:true });
 	push(states, [result.ok ? 'success' : result.kind, !!access(ASSETS_DIR + '/one.dat'), !!access(ASSETS_DIR + '/two.dat')]);
 }
@@ -75,10 +76,11 @@ printf('%J', [states, attempts, rollbacks]);`;
 		['startup_error', false, false],
 		['startup_error', false, false],
 		['startup_error', false, false],
+		['startup_error', false, false],
 		['success', true, true]
 	]);
-	assert.equal(rollbacks, 3);
-	assert.deepEqual(attempts, Array(7).fill(['one.dat', 'two.dat']).flat());
+	assert.equal(rollbacks, 4);
+	assert.deepEqual(attempts, Array(8).fill(['one.dat', 'two.dat']).flat());
 	assert.equal(readFileSync(join(dir, 'saved.dat'), 'utf8'), 'saved');
 	assert.equal(existsSync(join(dir, '.two.dat.tmp')), false);
 });

@@ -96,7 +96,7 @@ describe('package_contract', () => {
 
 		const shared = [
 			'outbounds: []', 'rules: []', 'rulesets: []', "ruleset_detour: ''",
-			"ruleset_interval: ''", "bootstrap_dns: ''", 'resolve_all: true', 'clients: []', "final: ''"
+			"ruleset_interval: ''", "bootstrap_dns: ''", "tunnel_dns: ''", "full_tunnel_dns: ''", 'resolve_all: true', 'clients: []', "final: ''"
 		];
 		for (const [method, expected] of [
 			['validate', shared],

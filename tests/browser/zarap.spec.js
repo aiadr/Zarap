@@ -28,7 +28,7 @@ async function openMaintenance(page) {
 // все позиции за собой, и тест ломается там, где ничего не менялось. Порядок
 // один в один повторяет объявление rpc в overview.js.
 const APPLY_ARGS = ['enabled', 'outbounds', 'rules', 'rulesets', 'ruleset_detour',
-                    'ruleset_interval', 'bootstrap_dns', 'resolve_all', 'tunnel_dns',
+                    'ruleset_interval', 'bootstrap_dns', 'resolve_all', 'tunnel_dns', 'full_tunnel_dns',
                     'clients', 'final'];
 
 function applyArgs(call) {
@@ -546,6 +546,7 @@ test('sends the resolver used inside the tunnel', async ({ page }) => {
   await expect(field).toHaveValue('https://1.1.1.1/dns-query');
 
   await field.fill('tcp://9.9.9.9');
+  await expect(page.locator('#zarap-full-tunnel-dns')).toHaveValue('tls://1.1.1.1:853#one.one.one.one');
   await page.getByRole('button', { name: 'Сохранить и применить' }).click();
   await expect(page.getByText('Конфигурация применена')).toBeVisible();
 
@@ -1142,10 +1143,12 @@ test('JSON transfer preserves names and guards across LANs, including absent dev
   await openZarap(page);
   await page.locator('#zarap-bootstrap-dns').fill('udp://9.9.9.9');
   await page.locator('#zarap-tunnel-dns').fill('tcp://1.1.1.1');
+  await page.locator('#zarap-full-tunnel-dns').fill('tls://9.9.9.9:853#dns.quad9.net');
   await page.locator('#zarap-resolve-all').check();
   await page.locator('tr[data-mac="00:11:22:33:44:55"] input[data-field="name"]').fill('Экран');
   const text = await transferFile(page);
   const { config } = JSON.parse(text);
+  expect(config.full_tunnel_dns).toBe('tls://9.9.9.9:853#dns.quad9.net');
   expect(config.clients).toEqual([
     { mac: '00:11:22:33:44:55', name: 'Экран' }, { mac: '10:20:30:40:50:60', name: 'Планшет' }
   ]);
@@ -1178,6 +1181,20 @@ test('JSON transfer preserves names and guards across LANs, including absent dev
   expect(apply).toEqual({ ...config, enabled: false, clients: [
     { ...config.clients[0], ip: '192.168.8.43' }, { ...config.clients[1], ip: '192.168.8.9' }
   ] });
+});
+
+test('old exports get protected DNS independently of the shared resolver', async ({ page }) => {
+  await openZarap(page);
+  await page.locator('#zarap-full-tunnel-dns').fill('tls://9.9.9.9:853#dns.quad9.net');
+  const doc = JSON.parse(await transferFile(page));
+  delete doc.config.full_tunnel_dns;
+  doc.config.tunnel_dns = 'udp://192.0.2.1';
+  const modal = await startImport(page);
+  await modal.locator('textarea').fill(JSON.stringify(doc));
+  await modal.getByText('Предпросмотр', { exact: true }).click();
+  await modal.getByText('Загрузить в редактор').click();
+  await expect(page.locator('#zarap-full-tunnel-dns')).toHaveValue('tls://1.1.1.1:853#one.one.one.one');
+  await expect(page.locator('#zarap-tunnel-dns')).toHaveValue('udp://192.0.2.1');
 });
 
 test('clipboard matches JSON, requires confirmation for lost protection and preserves foreign reservations', async ({ page }) => {

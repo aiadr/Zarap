@@ -15,7 +15,7 @@ describe('UCI on disk', { skip: !hasUci && 'no ucode UCI module' }, () => {
 	const backend = liftConstants(source, [
 		'const CAPTURE_PORT', 'const MARK ',
 		'const CONFIG ', 'const INBOUND_TAG ', 'const ASSETS_DIR ', 'const DNS_', 'const BOOTSTRAP_DEFAULT',
-		'const TUNNEL_DEFAULT', 'const RULESET_INTERVAL_DEFAULT', 'const BOOTSTRAP_SCHEMES'
+		'const CLIENT_DNS_DEFAULT', 'const TUNNEL_DEFAULT', 'const RULESET_INTERVAL_DEFAULT', 'const BOOTSTRAP_SCHEMES'
 	]) + '\n' + liftMany(source, [
 		'normalize_mac', 'valid_ipv4', 'normalize_domain', 'normalize_cidr', 'normalize_port',
 		'valid_ruleset_tag', 'dns_routes', 'dns_domain_tags', 'dnsmasq_section',
@@ -23,7 +23,7 @@ describe('UCI on disk', { skip: !hasUci && 'no ucode UCI module' }, () => {
 		'configure_dnsmasq', 'configure_uci', 'saved_rules', 'saved_rulesets',
 		'guarded_macs', 'saved_bootstrap', 'saved_tunnel_dns', 'static_leases',
 		'conditional_rule', 'device_routing', 'xray_domains', 'rule_jsons', 'nft_set', 'nft_config',
-		'result_error', 'input_error', 'parse_resolver', 'parse_bootstrap', 'parse_tunnel_dns',
+		'result_error', 'input_error', 'parse_resolver', 'parse_bootstrap', 'parse_tunnel_dns', 'parse_full_tunnel_dns',
 		'validate_outbounds', 'validate_rulesets', 'validate_ruleset_detour', 'validate_ruleset_interval',
 		'is_private_mac', 'ipv4_number', 'ipv4_text', 'address_suggester', 'device_list',
 		'valid_client_name', 'resolve_static_leases', 'validate_rules', 'valid_target', 'validate_clients', 'validate_request'
@@ -45,10 +45,10 @@ function ipv4_in_lan(ip) { return index(ip, '192.168.8.') == 0; }
 function connect() { return null; }
 function direct_networks() { return { v4:['192.168.1.0/24'], v6:['fe80::/10'] }; }
 ${backend}
-function apply(enabled, resolve_all, rules, sets, clients) {
+function apply(enabled, resolve_all, rules, sets, clients, dot) {
 	let u = cursor();
 	configure_uci(u, [], rules, 'direct', enabled, clients || [], sets, 'direct', '1d',
-		'udp://192.0.2.1', resolve_all, 'tcp://192.0.2.2');
+		'udp://192.0.2.1', resolve_all, 'tcp://192.0.2.2', dot);
 	for (let name in ['zarap', 'dhcp', 'xray'])
 		if (!u.commit(name)) die('commit failed: ' + name);
 	let c = cursor();
@@ -75,6 +75,18 @@ printf('%J', [on, off]);`);
 				}
 			}
 		}
+	});
+
+	test('full-tunnel DoT is stored separately and rejects cleartext even when disabled', t => {
+		const result = run(t, "config zarap 'main'", "config dnsmasq 'dns'", `
+let first = apply(true, false, [], []);
+let again = apply(false, false, [], [], [], 'tls://9.9.9.9:8853#dns.quad9.net');
+let invalid = validate_request({ full_tunnel_dns:'udp://9.9.9.9' }, false);
+printf('%J', [first.main, again.main, invalid]);`);
+		assert.equal(result[0].full_tunnel_dns, 'tls://1.1.1.1:853#one.one.one.one');
+		assert.equal(result[1].full_tunnel_dns, 'tls://9.9.9.9:8853#dns.quad9.net');
+		assert.equal(result[1].tunnel_dns, 'tcp://192.0.2.2');
+		assert.match(result[2].error, /DoT/);
 	});
 
 	test('validates both DNS settings even when saving a disabled configuration', t => {

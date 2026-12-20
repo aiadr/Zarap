@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import dgram from 'node:dgram';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
+import tls from 'node:tls';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { describe, test } from 'node:test';
@@ -88,13 +89,13 @@ function freeUdpPort() {
 	});
 }
 
-function sendUdpDns(port, name, qtype) {
+function sendUdpDns(port, name, qtype, timeout = 4000) {
 	return new Promise((resolve, reject) => {
 		const sock = dgram.createSocket('udp4');
 		const timer = setTimeout(() => {
 			sock.close();
 			reject(new Error(`DNS timeout for ${name} qtype=${qtype}`));
-		}, 4000);
+		}, timeout);
 		sock.once('message', (msg) => {
 			clearTimeout(timer);
 			sock.close();
@@ -144,7 +145,7 @@ describe('xray_binary_validation', {
 	const configTmpName = basename(configTmpMatch ? configTmpMatch[1] : '.xray.tmp.json');
 
 	const constants = liftConstants(source, [
-		'const CAPTURE_PORT', 'const INBOUND_TAG', 'const RESERVED_TAGS',
+		'const CLIENT_DNS_', 'const CAPTURE_PORT', 'const INBOUND_TAG', 'const RESERVED_TAGS',
 		'const DNS_TAG', 'const DNS_PORT', 'const DNS_OUT_TAG',
 		'const DNS_UPSTREAM', 'const BOOTSTRAP_TAG', 'const BOOTSTRAP_DEFAULT',
 		'const BOOTSTRAP_SCHEMES', 'const TUNNEL_DEFAULT'
@@ -152,9 +153,9 @@ describe('xray_binary_validation', {
 	const prelude = `${constants}\n${liftMany(source, [
 		'valid_outbound_tag', 'valid_ipv4', 'is_domain', 'result_error',
 		'input_error', 'parse_resolver', 'xray_dns_server', 'parse_bootstrap',
-		'parse_tunnel_dns', 'outbound_json', 'dns_routes', 'dns_domain_tags',
+		'parse_tunnel_dns', 'parse_full_tunnel_dns', 'outbound_json', 'dns_routes', 'dns_domain_tags',
 		'xray_domains', 'url_hostname', 'geodata_cron', 'asset_filename',
-		'ruleset_plan', 'rule_jsons', 'xray_config'
+		'ruleset_plan', 'rule_jsons', 'conditional_rule', 'client_dns_plan', 'xray_config'
 	])}`;
 
 	function generate(outbounds, rules, final, {
@@ -164,11 +165,12 @@ describe('xray_binary_validation', {
 		bootstrap = '',
 		resolveAll = false,
 		tunnelDns = '',
+		fullTunnelDns = '',
 		skipAssets = null
 	} = {}) {
 		return runUcodeJson(
 			ucode,
-			`${prelude}\nprintf('%J', xray_config(${JSON.stringify(outbounds)}, ${JSON.stringify(rules)}, ${JSON.stringify(final)}, ${JSON.stringify(ADDRESSES)}, ${JSON.stringify(rulesets)}, ${JSON.stringify(rulesetDetour)}, ${JSON.stringify(bootstrap)}, ${resolveAll ? 'true' : 'false'}, ${JSON.stringify(tunnelDns)}, ${JSON.stringify(skipAssets)}, ${JSON.stringify(rulesetInterval)}));\n`
+			`${prelude}\nprintf('%J', xray_config(${JSON.stringify(outbounds)}, ${JSON.stringify(rules)}, ${JSON.stringify(final)}, ${JSON.stringify(ADDRESSES)}, ${JSON.stringify(rulesets)}, ${JSON.stringify(rulesetDetour)}, ${JSON.stringify(bootstrap)}, ${resolveAll ? 'true' : 'false'}, ${JSON.stringify(tunnelDns)}, ${JSON.stringify(skipAssets)}, ${JSON.stringify(rulesetInterval)}, ${JSON.stringify(fullTunnelDns)}));\n`
 		);
 	}
 
@@ -201,6 +203,121 @@ describe('xray_binary_validation', {
 	test('minimal VLESS Reality TCP config passes xray run -test at CONFIG_TMP path', () => {
 		const config = generate([OUT_1], [{ clients: ['00:11:22:33:44:55'], target: 'out_1' }], 'direct');
 		checkWithXray(config);
+	});
+
+	test('client DNS bypasses shared DNS and uses only the selected outbound, even for A and AAAA',
+		{ timeout: 15000 }, async t => {
+		const dir = mkdtempSync(join(tmpdir(), 'zarap-client-'));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const key = join(dir, 'key.pem'), cert = join(dir, 'cert.pem');
+		const pem = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+			'-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=resolver.test',
+			'-addext', 'subjectAltName=DNS:resolver.test']);
+		assert.equal(pem.status, 0, pem.stderr?.toString());
+		const seen = [], connections = [];
+		const sockets = new Set();
+		async function resolver(label) {
+			const srv = tls.createServer({
+				key: readFileSync(key), cert: readFileSync(cert), ALPNProtocols: ['dot']
+			}, socket => {
+				assert.equal(socket.servername, 'resolver.test');
+				assert.equal(socket.alpnProtocol, 'dot');
+				sockets.add(socket);
+				socket.on('close', () => sockets.delete(socket));
+				socket.on('error', () => {});
+				let data = Buffer.alloc(0);
+				socket.on('data', chunk => {
+					data = Buffer.concat([data, chunk]);
+					while (data.length >= 2 && data.length >= data.readUInt16BE(0) + 2) {
+						const size = data.readUInt16BE(0) + 2;
+						const frame = data.subarray(0, size);
+						data = data.subarray(size);
+						const q = parseDnsQuestion(frame.subarray(2));
+						seen.push([label, q.name, q.qtype]);
+						frame.writeUInt16BE(0x8180, 4); // NOERROR, empty answer
+						socket.write(frame);
+					}
+				});
+			});
+			srv.on('connection', () => connections.push(label));
+			srv.listen(0, '127.0.0.1');
+			await once(srv, 'listening');
+			t.after(() => srv.close());
+			return srv.address().port;
+		}
+		const direct = await resolver('direct');
+		const tunnel = await resolver('tunnel');
+		const config = generate([OUT_2, { ...OUT_2, tag: 'out_1' }], [
+			{ domains: ['shared.test'], target: 'out_2' },
+			{ clients: [Object.keys(ADDRESSES)[0]], target: 'out_1' }
+		], 'direct', {
+			resolveAll: true, bootstrap: 'tcp://127.0.0.1:' + direct,
+			tunnelDns: 'tcp://127.0.0.1:' + direct,
+			fullTunnelDns: 'tls://127.0.0.1:' + direct + '#resolver.test'
+		});
+		checkWithXray(config);
+		const port = await freeUdpPort();
+		config.inbounds = config.inbounds.filter(i => i.tag === 'zarap-client-dns');
+		Object.assign(config.inbounds[0], { listen: '127.0.0.1', port });
+		// The configured resolver doubles as a trap. Only the chosen outbound
+		// can redirect the socket to the other port. No external traffic.
+		for (const out of config.outbounds) {
+			if (out.protocol !== 'vless') continue;
+			out.protocol = 'freedom';
+			delete out.streamSettings;
+			out.settings = { redirect: '127.0.0.1:' + (out.tag === 'out_1' ? tunnel : direct) };
+		}
+		config.routing.rules.find(r => r.inboundTag.includes('zarap-client-dns')).source = ['127.0.0.1/32'];
+		const dot = config.outbounds.find(o => o.tag === 'zarap-client-dns-out_1');
+		// Trust only the local test fixture in addition to the system bundle.
+		dot.streamSettings.tlsSettings.useSystemCA = true;
+		let log = '';
+		async function start() {
+			const file = join(dir, configTmpName);
+			writeFileSync(file, JSON.stringify(config));
+			const proc = spawn(xray, ['run', '-c', file], {
+				env: { ...process.env, SSL_CERT_FILE: cert }
+			});
+			t.after(() => {
+				proc.kill();
+				for (const sock of sockets) sock.destroy();
+			});
+			await new Promise((resolve, reject) => {
+				const read = chunk => {
+					log += chunk;
+					if (chunk.toString().includes('started')) resolve();
+				};
+				proc.stdout.on('data', read);
+				proc.stderr.on('data', read);
+				proc.once('exit', code => reject(new Error('xray exited: ' + code)));
+			});
+			return proc;
+		}
+		const first = await start();
+		const types = [1, 28, 16, 15, 33, 65];
+		for (const type of types)
+			assert.equal((await sendUdpDns(port, 'unlisted.test', type)).rcode, 0);
+		const tcp = net.connect(port, '127.0.0.1');
+		t.after(() => tcp.destroy());
+		const query = encodeDnsQuery(42, 'shared.test', 1);
+		const size = Buffer.alloc(2);
+		size.writeUInt16BE(query.length);
+		tcp.write(Buffer.concat([size, query]));
+		let reply = Buffer.alloc(0);
+		for await (const chunk of tcp) {
+			reply = Buffer.concat([reply, chunk]);
+			if (reply.length >= 2 + query.length) break;
+		}
+		assert.equal(reply.readUInt16BE(2), 42);
+		assert.deepEqual(seen, [...types.map(q => ['tunnel', 'unlisted.test', q]), ['tunnel', 'shared.test', 1]]);
+		first.kill();
+		await once(first, 'exit');
+		dot.streamSettings.tlsSettings.serverName = 'wrong.test';
+		await start();
+		await assert.rejects(sendUdpDns(port, 'private.test', 16, 1000), /DNS timeout/);
+		assert.match(log, /x509:.*wrong\.test/);
+		assert.equal(seen.length, types.length + 1);
+		assert.equal(connections.includes('direct'), false);
 	});
 
 	test('a negative bootstrap answer never falls back to the system resolver', { timeout: 10000 }, async t => {
