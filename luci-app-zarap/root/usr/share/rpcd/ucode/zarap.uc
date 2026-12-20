@@ -1828,7 +1828,7 @@ function cleanup_uci_candidate() {
 	}
 }
 
-function prepare_uci_candidate(outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, full_tunnel_dns) {
+function stage_uci(configure) {
 	mkdir(UCI_CANDIDATE);
 	chmod(UCI_CANDIDATE, 0700);
 	mkdir(UCI_CANDIDATE_DELTA);
@@ -1844,7 +1844,7 @@ function prepare_uci_candidate(outbounds, rules, final, enabled, clients, rulese
 	}
 
 	let candidate = cursor(UCI_CANDIDATE, UCI_CANDIDATE_DELTA);
-	if (!configure_uci(candidate, outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, full_tunnel_dns)) {
+	if (!configure(candidate)) {
 		cleanup_uci_candidate();
 		return result_error('Не удалось сформировать временный UCI-кандидат', '', 'startup_error');
 	}
@@ -1855,6 +1855,12 @@ function prepare_uci_candidate(outbounds, rules, final, enabled, clients, rulese
 		}
 
 	return { ok: true };
+}
+
+function prepare_uci_candidate(outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, full_tunnel_dns) {
+	return stage_uci(function(candidate) {
+		return configure_uci(candidate, outbounds, rules, final, enabled, clients, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, full_tunnel_dns);
+	});
 }
 
 function activate_uci_candidate() {
@@ -2629,16 +2635,13 @@ function discard_downloads(created) {
 		unlink(ASSETS_DIR + '/' + file);
 }
 
-function validate_candidate(outbounds, rules, final, clients, proxying, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, dry_run, full_tunnel_dns) {
+function stage_firewall(rules, address_of, proxying) {
 	let lan = lan_device();
 	// A redirect without an interface condition would capture traffic arriving
 	// from the WAN, so an unanswered ubus has to fail the apply outright.
 	if (!lan)
 		return result_error('Не удалось определить LAN-интерфейс через ubus', '', 'startup_error');
 
-	let address_of = {};
-	for (let client in clients)
-		address_of[client.mac] = client.ip;
 	let guarded = [];
 	for (let mac in guarded_macs(rules)) {
 		if (!address_of[mac])
@@ -2646,6 +2649,36 @@ function validate_candidate(outbounds, rules, final, clients, proxying, rulesets
 		push(guarded, { mac: mac, ip: address_of[mac] });
 	}
 
+	let client_dns = client_dns_plan(rules, address_of);
+	if (proxying && length(client_dns)) {
+		let sockets = capture('/usr/sbin/ss -H -lntup sport = :' + CLIENT_DNS_PORT);
+		if (sockets.code != 0)
+			return result_error('Не удалось проверить порт защищённого DNS ' + CLIENT_DNS_PORT);
+		for (let line in split(sockets.output, '\n'))
+			if (trim(line) && (index(line, '"xray"') < 0 || !length(saved_outbounds())))
+				return result_error('Порт защищённого DNS ' + CLIENT_DNS_PORT + ' уже занят');
+	}
+	let nft = nft_config(guarded, lan, proxying, client_dns);
+	if (writefile(NFT_TMP, nft) == null) {
+		unlink(NFT_TMP);
+		return result_error('Не удалось создать временный файл nftables', '', 'startup_error');
+	}
+	if (writefile(NFT_CHECK, 'table inet zarap_check {\n' + nft + '}\n') == null) {
+		unlink(NFT_TMP);
+		return result_error('Не удалось создать файл проверки nftables', '', 'startup_error');
+	}
+
+	if (system(['/usr/sbin/nft', '-c', '-f', NFT_CHECK]) != 0) {
+		unlink(NFT_TMP); unlink(NFT_CHECK);
+		return result_error('nftables отклонил сгенерированные правила', '', 'compatibility_error');
+	}
+	return { ok: true, guarded: map(guarded, function(client) { return client.ip; }), lan: lan };
+}
+
+function validate_candidate(outbounds, rules, final, clients, proxying, rulesets, ruleset_detour, ruleset_interval, bootstrap, resolve_all, tunnel_dns, dry_run, full_tunnel_dns) {
+	let address_of = {};
+	for (let client in clients)
+		address_of[client.mac] = client.ip;
 	let skip_assets = null;
 	if (dry_run) {
 		let plan = ruleset_plan(rules, rulesets);
@@ -2661,37 +2694,19 @@ function validate_candidate(outbounds, rules, final, clients, proxying, rulesets
 	mkdir('/etc/zarap');
 	chmod('/etc/zarap', 0700);
 	let xray = sprintf('%J', xray_config(outbounds, rules, final, address_of, rulesets, ruleset_detour, bootstrap, resolve_all, tunnel_dns, skip_assets, ruleset_interval, full_tunnel_dns)) + '\n';
-	let client_dns = client_dns_plan(rules, address_of);
-	if (proxying && length(client_dns)) {
-		let sockets = capture('/usr/sbin/ss -H -lntup sport = :' + CLIENT_DNS_PORT);
-		if (sockets.code != 0)
-			return result_error('Не удалось проверить порт защищённого DNS ' + CLIENT_DNS_PORT);
-		for (let line in split(sockets.output, '\n'))
-			if (trim(line) && (index(line, '"xray"') < 0 || !length(saved_outbounds())))
-				return result_error('Порт защищённого DNS ' + CLIENT_DNS_PORT + ' уже занят');
-	}
-	let nft = nft_config(guarded, lan, proxying, client_dns);
-	let config_written = writefile(CONFIG_TMP, xray);
-	let nft_written = writefile(NFT_TMP, nft);
-	if (config_written == null || nft_written == null) {
-		unlink(CONFIG_TMP); unlink(NFT_TMP);
-		return result_error('Не удалось создать временные файлы конфигурации', '', 'startup_error');
+	if (writefile(CONFIG_TMP, xray) == null) {
+		unlink(CONFIG_TMP);
+		return result_error('Не удалось создать временный файл Xray', '', 'startup_error');
 	}
 	chmod(CONFIG_TMP, 0600);
-	if (writefile(NFT_CHECK, 'table inet zarap_check {\n' + nft + '}\n') == null) {
-		unlink(CONFIG_TMP); unlink(NFT_TMP);
-		return result_error('Не удалось создать файл проверки nftables', '', 'startup_error');
-	}
-
 	if (xray_test(CONFIG_TMP) != 0) {
-		unlink(CONFIG_TMP); unlink(NFT_TMP); unlink(NFT_CHECK);
+		unlink(CONFIG_TMP);
 		return result_error('Установленный xray-core отклонил сгенерированную конфигурацию', '', 'compatibility_error');
 	}
-	if (system(['/usr/sbin/nft', '-c', '-f', NFT_CHECK]) != 0) {
-		unlink(CONFIG_TMP); unlink(NFT_TMP); unlink(NFT_CHECK);
-		return result_error('nftables отклонил сгенерированные правила', '', 'compatibility_error');
-	}
-	return { ok: true, xray: xray, nft: nft, guarded: map(guarded, function(client) { return client.ip; }), lan: lan };
+	let candidate = stage_firewall(rules, address_of, proxying);
+	if (!candidate.ok)
+		unlink(CONFIG_TMP);
+	return candidate;
 }
 
 // firewall4 rebuilds the chains from the generated file but leaves the contents
@@ -2915,6 +2930,79 @@ function startup_hint(rulesets) {
 		'загрузки списков. Причина отказа есть в журнале.';
 }
 
+function activate_candidate(candidate, enabled, replace_xray, rulesets) {
+	let backups = {};
+	for (let path in ['/etc/config/zarap', '/etc/config/dhcp', '/etc/config/xray', NFT_CONFIG])
+		backups[path] = readfile(path);
+	if (replace_xray)
+		backups[CONFIG] = readfile(CONFIG);
+	if (backups[CONFIG] != null) {
+		writefile(CONFIG + '.bak', backups[CONFIG]);
+		chmod(CONFIG + '.bak', 0600);
+	}
+
+	if (!activate_uci_candidate()) {
+		let restored = rollback(backups);
+		return result_error(restored ? 'Не удалось атомарно активировать UCI; изменения отменены' :
+			'Критическая ошибка активации UCI и rollback; kill switch не отключался', '', 'startup_error');
+	}
+	if (system(['/etc/init.d/dnsmasq', 'restart']) != 0) {
+		let restored = rollback(backups);
+		return result_error(restored ? 'dnsmasq не принял static DHCP lease; изменения отменены' :
+			'Критическая ошибка dnsmasq и rollback; kill switch не отключался', '', 'startup_error');
+	}
+
+	if ((replace_xray && !rename(CONFIG_TMP, CONFIG)) || !rename(NFT_TMP, NFT_CONFIG)) {
+		let restored = rollback(backups);
+		return result_error(restored ? 'Не удалось атомарно активировать файлы; изменения отменены' :
+			'Критическая ошибка активации файлов и rollback; kill switch не отключался', '', 'startup_error');
+	}
+	if (replace_xray) chmod(CONFIG, 0600);
+	unlink(NFT_CHECK);
+
+	if (system(['/etc/init.d/firewall', 'reload']) != 0) {
+		let restored = rollback(backups);
+		return result_error(restored ? 'firewall4 не принял правила Zarap; восстановлена предыдущая конфигурация' :
+			'Критическая ошибка firewall4 и rollback; загруженный kill switch не отключался', '', 'startup_error');
+	}
+
+	// Devices under a rule stay in the set even with Zarap switched off;
+	// releasing one means deleting its rule, which is the only thing that opens
+	// its WAN path.
+	let live_guarded = candidate.guarded;
+	let synced = sync_live_sets(live_guarded);
+	if (!synced.ok || !live_clients_match(live_guarded)) {
+		let restored = rollback(backups);
+		return result_error(restored ? 'Правила firewall в ядре не совпали с сохранёнными; восстановлена предыдущая конфигурация' :
+			'Критическая ошибка синхронизации правил и rollback; kill switch оставлен активным',
+			synced.output, 'startup_error');
+	}
+
+	let health;
+	if (enabled) {
+		health = system(['/etc/init.d/zarap', 'restart']) == 0 ? restart_xray_checked() : { ok: false };
+	}
+	else {
+		let stopped = system(['/etc/init.d/xray', 'stop']) == 0;
+		health = system(['/etc/init.d/zarap', 'stop']) == 0 && stopped ? check_runtime(false) : { ok: false };
+	}
+	if (health.client_dns === false && (!enabled || health.listener)) {
+		let restored = rollback(backups);
+		return result_error(restored ? 'Не удалось включить защиту DNS устройств. Изменения отменены' :
+			'Ошибка защиты DNS и отката. Проверьте правила firewall и Xray', '', 'startup_error');
+	}
+	if (!health.ok) {
+		let restored = rollback(backups);
+		let details = sprintf('%J', health);
+		let hint = startup_hint(rulesets);
+		return result_error(restored ? 'Локальная инфраструктура Zarap не прошла проверку; конфигурация восстановлена' :
+			'Критическая ошибка проверки и rollback; kill switch оставлен активным',
+			hint ? (hint + '\n' + details) : details, 'startup_error');
+	}
+
+	return { ok: true, enabled: enabled, health: health, kill_switch: health.firewall };
+}
+
 function apply_candidate(request, enabled, created) {
 	let plan = ruleset_plan(request.rules, request.rulesets);
 	if (enabled && length(plan.assets)) {
@@ -2942,79 +3030,14 @@ function apply_candidate(request, enabled, created) {
 		return uci_candidate;
 	}
 
-	let backups = {};
-	for (let path in ['/etc/config/zarap', '/etc/config/dhcp', '/etc/config/xray', CONFIG, NFT_CONFIG])
-		backups[path] = readfile(path);
-	if (backups[CONFIG] != null) {
-		writefile(CONFIG + '.bak', backups[CONFIG]);
-		chmod(CONFIG + '.bak', 0600);
-	}
-
-	if (!activate_uci_candidate()) {
-		let restored = rollback(backups);
-		return result_error(restored ? 'Не удалось атомарно активировать UCI; изменения отменены' :
-			'Критическая ошибка активации UCI и rollback; kill switch не отключался', '', 'startup_error');
-	}
-	if (system(['/etc/init.d/dnsmasq', 'restart']) != 0) {
-		let restored = rollback(backups);
-		return result_error(restored ? 'dnsmasq не принял static DHCP lease; изменения отменены' :
-			'Критическая ошибка dnsmasq и rollback; kill switch не отключался', '', 'startup_error');
-	}
-
-	if (!rename(CONFIG_TMP, CONFIG) || !rename(NFT_TMP, NFT_CONFIG)) {
-		let restored = rollback(backups);
-		return result_error(restored ? 'Не удалось атомарно активировать файлы; изменения отменены' :
-			'Критическая ошибка активации файлов и rollback; kill switch не отключался', '', 'startup_error');
-	}
-	chmod(CONFIG, 0600);
-	unlink(NFT_CHECK);
-
-	if (system(['/etc/init.d/firewall', 'reload']) != 0) {
-		let restored = rollback(backups);
-		return result_error(restored ? 'firewall4 не принял правила Zarap; восстановлена предыдущая конфигурация' :
-			'Критическая ошибка firewall4 и rollback; загруженный kill switch не отключался', '', 'startup_error');
-	}
-
-	// Devices under a rule stay in the set even with Zarap switched off;
-	// releasing one means deleting its rule, which is the only thing that opens
-	// its WAN path.
-	let live_guarded = candidate.guarded;
-	let synced = sync_live_sets(live_guarded);
-	if (!synced.ok || !live_clients_match(live_guarded)) {
-		let restored = rollback(backups);
-		return result_error(restored ? 'Правила firewall в ядре не совпали с сохранёнными; восстановлена предыдущая конфигурация' :
-			'Критическая ошибка синхронизации правил и rollback; kill switch оставлен активным',
-			synced.output, 'startup_error');
-	}
-
-	let health;
-	if (enabled) {
-		health = system(['/etc/init.d/zarap', 'restart']) == 0 ? restart_xray_checked() : { ok: false };
-	}
-	else {
-		system(['/etc/init.d/xray', 'stop']);
-		health = system(['/etc/init.d/zarap', 'stop']) == 0 ? check_runtime(false) : { ok: false };
-	}
-	if (health.client_dns === false && (!enabled || health.listener)) {
-		let restored = rollback(backups);
-		return result_error(restored ? 'Не удалось включить защиту DNS устройств. Изменения отменены' :
-			'Ошибка защиты DNS и отката. Проверьте правила firewall и Xray', '', 'startup_error');
-	}
-	if (!health.ok) {
-		let restored = rollback(backups);
-		let details = sprintf('%J', health);
-		let hint = startup_hint(request.rulesets);
-		return result_error(restored ? 'Локальная инфраструктура Zarap не прошла проверку; конфигурация восстановлена' :
-			'Критическая ошибка проверки и rollback; kill switch оставлен активным',
-			hint ? (hint + '\n' + details) : details, 'startup_error');
-	}
-
-	// Лишние .dat-файлы от удалённых или заменённых наборов убираются только
-	// после успешного check_runtime(), чтобы rollback() всегда находил прежние файлы.
+	let result = activate_candidate(candidate, enabled, true, request.rulesets);
+	if (!result.ok)
+		return result;
+	// Delete unused assets only once the running configuration has passed all checks.
 	cleanup_stale_assets(plan.assets);
 	clear_assets_backup();
-
-	return { ok: true, enabled: enabled, clients: request.clients, health: health };
+	result.clients = request.clients;
+	return result;
 }
 
 function apply_configuration(args) {
@@ -3216,6 +3239,27 @@ function unmanaged_xray() {
 	let conffiles = uci_list(uci.get('xray', 'config', 'conffiles'));
 	let confdir = trim('' + (uci.get('xray', 'config', 'confdir') || ''));
 	return confdir != '' || length(conffiles) != 1 || conffiles[0] != CONFIG;
+}
+
+// Stop uses only committed settings. Keep the Xray file, leases and rules intact
+// even if Xray itself is broken or an asset is no longer available.
+function stop_configuration() {
+	if (unmanaged_xray())
+		return result_error('Служба Xray не управляется Zarap');
+	let candidate = stage_firewall(saved_rules(), lease_addresses(), false);
+	if (!candidate.ok)
+		return candidate;
+	let staged = stage_uci(function(uci) {
+		if (!uci.load('zarap') || !uci.load('dhcp') || !uci.load('xray'))
+			return false;
+		configure_dnsmasq(uci, [], false, false);
+		return uci.set('zarap', 'main', 'enabled', '0') && uci.set('xray', 'enabled', 'enabled', '0');
+	});
+	if (!staged.ok) {
+		unlink(NFT_TMP); unlink(NFT_CHECK);
+		return staged;
+	}
+	return activate_candidate(candidate, false, false, []);
 }
 
 function status(include_macs) {
@@ -3622,14 +3666,7 @@ const methods = {
 				result_error('После перезапуска не прошла проверка процесса, TProxy, DNS, nftables или маршрутизации', sprintf('%J', health), 'startup_error');
 		})
 	},
-	stop: {
-		call: locked(function() {
-			let code = system(['/etc/init.d/xray', 'stop']);
-			let firewall = system('/usr/sbin/nft list chain inet fw4 zarap_killswitch_forward >/dev/null 2>&1') == 0;
-			return code == 0 && firewall ? { ok: true, kill_switch: true } :
-				result_error('Не удалось безопасно остановить xray с активным kill switch', '', 'startup_error');
-		})
-	},
+	stop: { call: locked(function() { return stop_configuration(); }) },
 	logs: { call: function() { return logs(); } },
 	inspect_ruleset: {
 		args: { url: '', kind: '', outbounds: [], ruleset_detour: '', bootstrap_dns: '' },

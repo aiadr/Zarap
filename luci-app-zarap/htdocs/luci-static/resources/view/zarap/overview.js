@@ -1883,7 +1883,7 @@ return view.extend({
 						E('button', {
 							'class': 'btn cbi-button-negative',
 							'disabled': status.enabled ? null : '',
-							'title': status.enabled ? '' : _('Zarap уже выключен'),
+							'title': status.enabled ? _('Выключить Zarap до ручного включения. Kill switch останется активным') : _('Zarap уже выключен'),
 							'click': ui.createHandlerFn(this, async function() {
 								if (notify(await callStop(), _('Zarap остановлен; kill switch для выбранных устройств сохранён')))
 									window.location.reload();

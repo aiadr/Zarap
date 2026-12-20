@@ -103,6 +103,47 @@ printf('%J', [off, on, validate_request(args, false)]);`);
 		assert.match(result[2].error, /#имя/);
 	});
 
+	test('Stop restores DNS and disables both services without rewriting leases or Xray', t => {
+		const result = run(t, 'config zarap main', "config dnsmasq dns\n list server '8.8.8.8'", `
+let mac = '00:11:22:33:44:55';
+apply(true, true, [{ clients:[mac], target:'out_1' }], [], [{ mac:mac, ip:'192.168.8.9', name:'Laptop' }]);
+let calls = [], nft;
+const NFT_TMP = 'tmp', NFT_CONFIG = 'rules', NFT_CHECK = 'check', CLIENT_DNS_PORT = 7894;
+function lan_device() { return 'br-lan'; }
+function writefile(path, text) { if (path == NFT_TMP) nft = text; return length(text); }
+function readfile(path) { return null; }
+function rename(from, to) { return from == NFT_TMP && to == NFT_CONFIG; }
+function unlink(path) {}
+function system(cmd) { push(calls, cmd[0] + ' ' + cmd[1]); return 0; }
+function stage_uci(fn) {
+	let u = cursor();
+	if (!fn(u)) die('staging failed');
+	for (let name in ['zarap', 'dhcp', 'xray']) if (!u.commit(name)) die(name);
+	return { ok:true };
+}
+function activate_uci_candidate() { return true; }
+function sync_live_sets(ips) { return { ok:ips[0] == '192.168.8.9' }; }
+function live_clients_match() { return true; }
+function check_runtime(enabled) { return { ok:!enabled, firewall:true }; }
+${liftMany(source, ['lease_addresses', 'client_dns_plan', 'stage_firewall', 'unmanaged_xray', 'activate_candidate', 'stop_configuration'])}
+let stopped = stop_configuration();
+let c = cursor();
+printf('%J', { stopped:stopped, nft:nft, calls:calls, lease:lease_addresses()[mac],
+	main:c.get_all('zarap','main'), xray:c.get('xray','enabled','enabled'), dns:c.get_all('dhcp','dns') });`);
+		assert.equal(result.stopped.kill_switch, true);
+		assert.deepEqual(result.calls, ['/usr/sbin/nft -c', '/etc/init.d/dnsmasq restart',
+			'/etc/init.d/firewall reload', '/etc/init.d/xray stop', '/etc/init.d/zarap stop']);
+		assert.deepEqual(result.dns.server, ['8.8.8.8']);
+		assert.equal(result.main.enabled, '0');
+		assert.equal(result.main.resolve_all, '1');
+		assert.equal(result.xray, '0');
+		assert.equal(result.lease, '192.168.8.9');
+		assert.doesNotMatch(result.nft, /tproxy ip to|redirect to/);
+		assert.match(result.nft, /th dport 53 drop/);
+		assert.match(result.nft, /ip saddr @zarap_guarded_v4 reject/);
+		assert.match(result.nft, /jump zarap_lease_guard/);
+	});
+
 	test('two applies and disable restore previously absent keys across fresh cursors', t => {
 		const result = run(t, "config zarap 'main'", "config dnsmasq 'dns'", `
 let rules = [{ target:'out_1', domains:['one.test'] }, { target:'out_2', domains:['two.test'] }];

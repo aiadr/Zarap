@@ -14,7 +14,7 @@ test('apply retries bad or partial downloads and keeps existing files', { skip: 
 	const dir = mkdtempSync(join(tmpdir(), 'zarap-assets-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const source = liftMany(readBackend(), [
-		'result_error', 'fresh_preview', 'verify_categories', 'cached_dat', 'overlay_free', 'dat_limit', 'fetch_assets', 'discard_downloads', 'apply_candidate', 'apply_configuration'
+		'result_error', 'fresh_preview', 'verify_categories', 'cached_dat', 'overlay_free', 'dat_limit', 'fetch_assets', 'discard_downloads', 'activate_candidate', 'apply_candidate', 'apply_configuration'
 	]).replaceAll("'/etc/zarap'", 'ASSETS_DIR').replaceAll("'/etc/config/", "ASSETS_DIR + '/");
 	writeFileSync(join(dir, 'saved.dat'), 'saved');
 	writeFileSync(join(dir, 'one.dat'), 'stale from a failed apply');

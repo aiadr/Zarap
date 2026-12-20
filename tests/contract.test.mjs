@@ -160,7 +160,7 @@ describe('package_contract', () => {
 		assert.ok(refreshBody.includes('if (!enabled) {'));
 
 		const applyBody = BACKEND.split('function apply_candidate(')[1].split('\nfunction ')[0];
-		const checkPos = applyBody.indexOf('restart_xray_checked()');
+		const checkPos = applyBody.indexOf('activate_candidate(');
 		const cleanupPos = applyBody.indexOf('cleanup_stale_assets(plan.assets)');
 		assert.ok(checkPos > 0 && cleanupPos > checkPos, 'stale .dat cleanup must happen after check_runtime');
 		const rollback = BACKEND.split('function rollback(')[1].split('\nfunction ')[0];
