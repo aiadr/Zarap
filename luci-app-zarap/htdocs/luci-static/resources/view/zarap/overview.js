@@ -2081,7 +2081,10 @@ return view.extend({
 										const label = document.querySelector('#zarap-ruleset-label');
 										const address = url.value.trim();
 										if (!validSourceUrl(address)) {
-											ui.addNotification(null, E('p', {}, _('Адрес списка должен начинаться с https://')), 'error');
+											const message = address.startsWith('https://') && address.length > 'https://'.length
+												? _('В адресе списка недопустимы пробелы, кавычки, угловые скобки и обратная косая черта. Используйте URL-кодирование.')
+												: _('Введите полный адрес списка, начиная с https://');
+											ui.addNotification(null, E('p', {}, message), 'error');
 											url.focus();
 											return;
 										}

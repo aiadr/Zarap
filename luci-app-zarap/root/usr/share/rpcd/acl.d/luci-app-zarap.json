@@ -3,13 +3,13 @@
 		"description": "Manage Zarap transparent proxy",
 		"read": {
 			"ubus": {
-				"zarap": [ "status", "validate", "logs", "updates" ]
+				"zarap": [ "status", "logs", "updates" ]
 			},
 			"uci": [ "zarap", "dhcp", "network" ]
 		},
 		"write": {
 			"ubus": {
-				"zarap": [ "apply", "restart", "stop", "inspect_ruleset", "refresh_rulesets", "update_component" ]
+				"zarap": [ "validate", "apply", "restart", "stop", "inspect_ruleset", "refresh_rulesets", "update_component" ]
 			},
 			"uci": [ "zarap", "dhcp" ]
 		}

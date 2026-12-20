@@ -2157,14 +2157,45 @@ function client_dot_configured(clients, value) {
 	return false;
 }
 
+// nft may reorder members, wrap long sets or omit braces for a single value.
+// Compare the entire allow list and both drop lists, including stale entries.
+function lease_guard_matches(chain, guarded, addresses) {
+	let pairs = [], ips = [], macs = [];
+	for (let mac in guarded) {
+		let ip = addresses[mac];
+		if (!ip)
+			return false;
+		push(pairs, ip + ' . ' + lc(mac));
+		push(ips, ip);
+		push(macs, lc(mac));
+	}
+
+	let text = replace(lc(chain), /[{}]/g, ' ');
+	text = trim(replace(text, /\s+/g, ' '));
+	let rules = match(text, /chain zarap_lease_guard ip saddr \. ether saddr (.+) return ether saddr (.+) drop ip saddr (.+) drop$/);
+	if (!rules)
+		return false;
+	let expected = [pairs, macs, ips];
+	for (let i, members in expected) {
+		let actual = map(split(rules[i + 1], ','), function(value) { return trim(value); });
+		if (join(',', sort(actual)) != join(',', sort(members)))
+			return false;
+	}
+	return true;
+}
+
 function check_runtime(enabled, wait_seconds, previous_pid) {
 	let firewall = system('/usr/sbin/nft list chain inet fw4 zarap_killswitch_forward >/dev/null 2>&1') == 0 &&
 		system('/usr/sbin/nft list chain inet fw4 zarap_prerouting >/dev/null 2>&1') == 0;
-	let rules = saved_rules();
+	let rules = saved_rules(), addresses = lease_addresses();
+	let guarded = guarded_macs(rules);
 	// Upgrading the package preserves old generated nft files.
-	if (length(guarded_macs(rules)))
-		firewall = firewall && system('/usr/sbin/nft list chain inet fw4 zarap_prerouting | grep -q "jump zarap_lease_guard"') == 0;
-	let clients = client_dns_plan(rules, lease_addresses(), true);
+	if (firewall && length(guarded)) {
+		let live = capture('/usr/sbin/nft -n list chain inet fw4 zarap_lease_guard 2>/dev/null');
+		firewall = live.code == 0 && lease_guard_matches(live.output, guarded, addresses) &&
+			system('/usr/sbin/nft list chain inet fw4 zarap_prerouting | grep -q "jump zarap_lease_guard"') == 0;
+	}
+	let clients = client_dns_plan(rules, addresses, true);
 	let needs_dns = length(clients) > 0;
 	let dns_config = !needs_dns || (client_dns_firewall(enabled, clients) &&
 		(!enabled || client_dot_configured(clients, saved_full_tunnel_dns())));

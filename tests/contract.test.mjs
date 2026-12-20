@@ -145,6 +145,8 @@ describe('package_contract', () => {
 		const methodsBody = BACKEND.split('const methods = {')[1];
 		const declared = new Set([...methodsBody.matchAll(/^\t(\w+): \{/gm)].map((m) => m[1]));
 		assert.deepEqual(declared, granted);
+		assert.ok(!acl.read.ubus.zarap.includes('validate'));
+		assert.ok(acl.write.ubus.zarap.includes('validate'));
 		assert.ok(acl.write.ubus.zarap.includes('refresh_rulesets'));
 	});
 

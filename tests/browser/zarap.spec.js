@@ -425,6 +425,11 @@ test('requires HTTPS and accepts a DAT endpoint without a file extension', async
   await expect(page.locator('#notifications .error')).toContainText('https://');
   await expect(url).toBeFocused();
   await expect(page.locator('tr[data-ruleset="rs_2"]')).toHaveCount(0);
+  await url.fill('https://example.org/<geo>.dat');
+  await page.locator('#zarap-add-ruleset').click();
+  await expect(page.locator('#notifications .error').last()).toContainText('угловые скобки');
+  await expect(url).toBeFocused();
+  expect(await page.evaluate(() => window.__rpcCalls.some(call => call.method === 'inspect_ruleset'))).toBe(false);
   await url.fill('https://example.org/download?rev=1');
   await page.locator('#zarap-add-ruleset').click();
   await expect(page.locator('tr[data-ruleset="rs_2"]')).toContainText('geosite · 4 КиБ');

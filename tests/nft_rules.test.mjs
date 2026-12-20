@@ -118,12 +118,32 @@ printf('%J', client_dns_firewall(${enabled}, ${JSON.stringify(clients)}));`;
 		}
 	});
 
-	test('runtime accepts nft output for singleton and multiple DNS clients', { skip: nftInfo.skip }, () => {
+	function leaseGuardReady(chain, clients) {
+		const guarded = Object.fromEntries(clients.map(c => [c.mac, true]));
+		const addresses = Object.fromEntries(clients.map(c => [c.mac, c.ip]));
+		return JSON.parse(runUcode(ucode, [
+			liftMany(source, ['lease_guard_matches']),
+			"printf('%J', lease_guard_matches(" + [chain, guarded, addresses].map(v => JSON.stringify(v)).join(',') + '));'
+		].join('\n')));
+	}
+
+	test('guard compares complete pairs and both drop lists with current DHCP reservations', () => {
+		const chain = generate().split('chain zarap_prerouting')[0];
+		assert.ok(leaseGuardReady(chain.replaceAll(', ', ',\n\t'), [...leases].reverse()));
+		const swapped = leases.map((c, i) => ({ mac: c.mac, ip: leases[1 - i].ip }));
+		assert.equal(leaseGuardReady(chain, swapped), false);
+		assert.equal(leaseGuardReady(chain, leases.slice(1)), false);
+		assert.equal(leaseGuardReady(chain, [leases[0], { mac: leases[1].mac }]), false);
+		assert.equal(leaseGuardReady(chain.replace('10:AB:3C:D4:5E:F0 } drop', '10:AB:3C:D4:5E:F1 } drop'), leases), false);
+		assert.equal(leaseGuardReady(chain.replace('192.168.10.42 } drop', '192.168.10.4 } drop'), leases), false);
+	});
+
+	test('runtime accepts nft output for singleton and multiple DNS and lease guards', { skip: nftInfo.skip }, () => {
 		const table = ['inet', 'zarap_dns_test_' + process.pid];
 		for (const clients of [dnsClients.slice(1), dnsClients]) {
 			for (const enabled of [true, false]) {
-				// Install only DNS rules on a fictitious interface in an isolated table.
-				const text = generate(GUARDED, String(enabled), "'zarap-test0'", clients);
+				// Install DNS and lease guards on a fictitious interface in an isolated table.
+				const text = generate(JSON.stringify(clients), String(enabled), "'zarap-test0'", clients);
 				const dns = text.slice(text.indexOf('chain zarap_'), text.indexOf('chain zarap_killswitch_forward'))
 					.split('\n').filter(line => !line.includes('@zarap_direct_v4') && !line.includes('tproxy ip')).join('\n');
 				const added = runNftFile(`table ${table.join(' ')} {\n${dns}\n}\n`);
@@ -136,6 +156,9 @@ printf('%J', client_dns_firewall(${enabled}, ${JSON.stringify(clients)}));`;
 						chains[name] = live.stdout;
 					}
 					assert.ok(firewallReady(enabled, chains, clients), JSON.stringify(chains));
+					const guard = runNft(['-n', 'list', 'chain', ...table, 'zarap_lease_guard']);
+					assert.equal(guard.status, 0, guard.stderr);
+					assert.ok(leaseGuardReady(guard.stdout, clients), guard.stdout);
 				} finally {
 					runNft(['delete', 'table', ...table]);
 				}
