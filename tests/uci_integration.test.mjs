@@ -209,7 +209,7 @@ if (!resolved.ok) die(resolved.error);
 if (resolved.clients[0].name != 'TV (Room №1) +') die('foreign lease name was replaced');
 apply(false, false, [{ clients:macs, target:'block' }], [], resolved.clients);
 let saved = saved_rules(), after = static_leases().by_mac;
-let guarded = map(keys(guarded_macs(saved)), function(mac) { return after[mac].ip; });
+let guarded = map(keys(guarded_macs(saved)), function(mac) { return after[mac]; });
 printf('%J', { preview:preview, stale:stale, after:after, nft:nft_config(guarded, 'br-lan', false) });`);
 		assert.ok(result.preview.every(device => !device.guarded));
 		assert.equal(result.preview[0].foreign_lease, true);
@@ -256,7 +256,7 @@ let guarded = keys(guarded_macs(saved_rules())), after = static_leases().by_mac;
 printf('%J', {
 	saved:saved, off:saved_rules(), before:before, after:after,
 	guarded:guarded, route:device_routing(clients[0].mac, saved, 'direct'),
-	nft:nft_config(map(guarded, function(mac) { return after[mac].ip; }), 'br-lan', false),
+	nft:nft_config(map(guarded, function(mac) { return after[mac]; }), 'br-lan', false),
 	xray:rule_jsons(saved[1], ips, {}, null)
 });`);
 		const macs = ['00:11:22:33:44:55', '10:20:30:40:50:60'];

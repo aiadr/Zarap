@@ -6,7 +6,7 @@ const ucode = findUcode();
 
 describe('runtime_check', { skip: !ucode && 'no ucode interpreter available' }, () => {
 	const body = liftMany(readBackend(), [
-		'tproxy_pid', 'client_dns_listening', 'check_runtime', 'restart_xray_checked'
+		'guarded_macs', 'tproxy_pid', 'client_dns_listening', 'check_runtime', 'restart_xray_checked'
 	]);
 
 	function runCheck(appearsAt, waitSeconds, {

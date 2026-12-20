@@ -21,7 +21,11 @@ function connect() {
 }
 `;
 
-const GUARDED = "[ '192.168.10.167', '192.168.10.42' ]";
+const leases = [
+	{ ip: '192.168.10.167', mac: '00:11:22:33:44:55' },
+	{ ip: '192.168.10.42', mac: '10:AB:3C:D4:5E:F0' }
+];
+const GUARDED = JSON.stringify(leases);
 const LAN = "'br-lan'";
 
 function resolveNft() {
@@ -76,10 +80,7 @@ describe('nft_rules', { skip: !ucode && 'no ucode interpreter available' }, () =
 		return runUcode(ucode, `${prelude}\nprint(nft_config(${guarded}, ${lan}, ${proxying}, ${JSON.stringify(dns)}));\n`);
 	}
 
-	const dnsClients = [
-		{ ip: '192.168.10.167', mac: '00:11:22:33:44:55' },
-		{ ip: '192.168.10.42', mac: '10:AB:3C:D4:5E:F0' }
-	];
+	const dnsClients = leases;
 
 	function firewallReady(enabled, chains, clients = dnsClients) {
 		const script = `
@@ -219,7 +220,7 @@ const NFT_SYNC = '/tmp/zarap-nft-sync.conf';
 `;
 		const rendered = runUcode(
 			ucode,
-			`${stubs}\n${liftMany(source, ['valid_ipv4', 'network_v4', 'v4_covered', 'direct_networks', 'sync_live_sets'])}\nsync_live_sets(${GUARDED});\n`
+			`${stubs}\n${liftMany(source, ['valid_ipv4', 'network_v4', 'v4_covered', 'direct_networks', 'sync_live_sets'])}\nsync_live_sets(${JSON.stringify(leases.map(client => client.ip))});\n`
 		);
 
 		assert.ok(rendered.includes('flush set inet fw4 zarap_guarded_v4'));
@@ -265,26 +266,31 @@ const NFT_SYNC = '/tmp/zarap-nft-sync.conf';
 		assert.ok(ruleset.includes('192.168.10.167'));
 	});
 
-	test('capture does not depend on the guarded devices', () => {
-		const prerouting = (ruleset) => ruleset.split('chain zarap_prerouting {')[1].split('}')[0];
-		const empty = prerouting(generate('[]'));
-		const one = prerouting(generate("[ '192.168.10.167' ]"));
-		const many = prerouting(generate());
-		assert.equal(empty, one);
-		assert.equal(one, many);
+	test('all guarded pairs must match before TProxy, independent of the DNS subset', () => {
+		for (const on of [true, false]) {
+			const rules = generate(GUARDED, String(on), LAN, leases.slice(0, 1));
+			const guard = rules.split('chain zarap_lease_guard {')[1].split('\n}')[0];
+			assert.match(guard, /ip saddr \. ether saddr .*192\.168\.10\.167 \. 00:11:22:33:44:55, 192\.168\.10\.42 \. 10:AB:3C:D4:5E:F0 .*return/);
+			assert.match(guard, /return[\s\S]*ether saddr .*10:AB:3C:D4:5E:F0 .*drop[\s\S]*ip saddr .*192\.168\.10\.42 .*drop/);
+			const jump = rules.indexOf('iifname "br-lan" meta nfproto ipv4 jump zarap_lease_guard');
+			assert.ok(jump > rules.indexOf('ip daddr @zarap_direct_v4 return'));
+			if (on) assert.ok(jump < rules.indexOf('tproxy ip to'));
+			else assert.ok(!rules.includes('tproxy ip to'));
+		}
+		assert.ok(!generate('[]').includes('zarap_lease_guard'));
 	});
 
 	test('ipv6 is barred for the whole lan', () => {
 		for (const guarded of ['[]', GUARDED]) {
 			const ruleset = generate(guarded);
 			assert.ok(ruleset.includes('iifname "br-lan" ether type ip6 reject'));
-			assert.ok(!ruleset.includes('ether saddr'));
+			assert.ok(!ruleset.includes('ip6 saddr'));
 			assert.ok(!ruleset.includes('zarap_guarded_mac'));
 		}
 	});
 
 	test('an unguarded device is absent from the kill switch', () => {
-		const ruleset = generate("[ '192.168.10.167' ]");
+		const ruleset = generate(JSON.stringify(leases.slice(0, 1)));
 		assert.ok(ruleset.includes('192.168.10.167'));
 		assert.ok(!ruleset.includes('192.168.10.42'));
 	});
