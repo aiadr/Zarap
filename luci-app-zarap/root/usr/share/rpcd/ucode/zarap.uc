@@ -2950,7 +2950,7 @@ function apply_candidate(request, enabled, created) {
 		system(['/etc/init.d/xray', 'stop']);
 		health = system(['/etc/init.d/zarap', 'stop']) == 0 ? check_runtime(false) : { ok: false };
 	}
-	if (health.client_dns === false) {
+	if (health.client_dns === false && (!enabled || health.listener)) {
 		let restored = rollback(backups);
 		return result_error(restored ? 'Не удалось включить защиту DNS устройств. Изменения отменены' :
 			'Ошибка защиты DNS и отката. Проверьте правила firewall и Xray', '', 'startup_error');
