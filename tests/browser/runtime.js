@@ -118,7 +118,7 @@ const handlers = {
         status.devices.push({ mac, ip: '', suggested_ip: window.__mockState.suggested });
     return status;
   },
-  logs: () => ({ ok: true, logs: 'xray запущен\nUUID: [скрыто]\nReality key: [скрыто]' }),
+  logs: () => ({ ok: true, logs: window.__logsOverride ?? 'xray запущен\nUUID: [скрыто]\nReality key: [скрыто]' }),
   updates: refresh => (refresh && window.__mockState.updatesRpcStatus != null
     ? window.__mockState.updatesRpcStatus
     : refresh && window.__mockState.updatesError
@@ -183,11 +183,15 @@ window.rpc = {
 function append(parent, value) {
   if (value == null || value === false)
     return;
+  // Match LuCI dom.append: bare strings are HTML, strings in arrays are text.
   if (Array.isArray(value)) {
-    value.forEach(item => append(parent, item));
-    return;
+    for (const item of value)
+      parent.append(item instanceof Node ? item : document.createTextNode(String(item)));
+  } else if (value instanceof Node) {
+    parent.append(value);
+  } else {
+    parent.innerHTML = String(value);
   }
-  parent.append(value instanceof Node ? value : document.createTextNode(String(value)));
 }
 
 window.E = function(tag, attributes, children) {
@@ -236,7 +240,7 @@ window.ui = {
   showModal(title, content) {
     const root = document.querySelector('#modal-root');
     root.replaceChildren(E('div', { id: 'modal', role: 'dialog', 'aria-modal': 'true' }, [
-      E('h2', {}, title), content
+      E('h2', {}, title), ...[content].flat()
     ]));
   },
   hideModal() {

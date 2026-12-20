@@ -192,6 +192,8 @@ describe('rule_conditions', { skip: !ucode && 'no ucode interpreter available' }
 
 		assert.ok(rulesets([{ tag: 'ads', url: 'https://example.org/a.dat' }]).error.includes('Некорректное имя'));
 		assert.ok(rulesets([{ tag: 'rs_1', url: 'http://example.org/a.dat' }]).error.includes('https://'));
+		for (const c of ['<', '>', '"', "'", ' ', '\t', '\n', '\\'])
+			assert.equal(rulesets([{ tag: 'rs_1', url: 'https://example.org/a' + c + 'b' }]).ok, false, c);
 		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/download?rev=1' }]).ok);
 		assert.ok(rulesets([{ tag: 'rs_1', url: 'example.org/a.dat' }]).error.includes('https://'));
 		assert.ok(rulesets([{ tag: 'rs_1', url: 'https://example.org/a.dat', kind: 'domain' }]).error.includes('geosite'));

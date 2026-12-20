@@ -49,6 +49,12 @@ describe('bootstrap_dns', { skip: !ucode && 'no ucode interpreter available' }, 
 			assert.equal(parseDot(bad).ok, false, bad);
 	});
 
+	test('DoH paths must be URL encoded', () => {
+		for (const c of ['<', '>', '"', "'", ' ', '\t', '\n', '\\'])
+			assert.equal(parse('https://1.1.1.1/a' + c + 'b').ok, false, c);
+		assert.equal(parseTunnel('https://1.1.1.1/a%20b').ok, true);
+	});
+
 	test('an empty setting falls back to the router itself', () => {
 		for (const value of ['', '   ', null]) {
 			const parsed = parse(value);

@@ -1355,3 +1355,20 @@ test('export calls out a pending VLESS link and an empty device list has no disa
   await expect(modal).toContainText('устройств с kill switch — 0');
   await expect(modal).not.toContainText('Zarap выключен');
 });
+
+test('LuCI renders logs, status and source URLs as literal text', async ({ page }) => {
+  const marker = '<b data-marker="literal">текст</b>';
+  await page.addInitScript(value => {
+    window.__logsOverride = value;
+    window.__statusOverride = {
+      message: value,
+      rulesets: [{ tag: 'rs_1', label: 'Test', kind: 'geosite', url: 'https://example.test/' + value }]
+    };
+  }, marker);
+  await openZarap(page);
+  await expect(page.locator('#app')).toContainText(marker);
+  await expect(page.locator('#zarap-rulesets-body code')).toHaveText('https://example.test/' + marker);
+  await openMaintenance(page);
+  await expect(page.locator('#zarap-tab-maintenance pre')).toHaveText(marker);
+  await expect(page.locator('[data-marker]')).toHaveCount(0);
+});

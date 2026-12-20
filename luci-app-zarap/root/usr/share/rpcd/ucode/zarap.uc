@@ -424,8 +424,8 @@ function validate_rulesets(input) {
 		let url = trim('' + (entry?.url || ''));
 		// Модуль geodata в xray-core принимает только https:// (http://
 		// отклоняется на сборке конфигурации).
-		if (!match(url, /^https:\/\/[!-~]+$/))
-			return input_error('Адрес набора ' + tag + ' должен начинаться с https://');
+		if (!match(url, /^https:\/\/[!-~]+$/) || match(url, /[[:cntrl:][:space:]<>"'\\]/))
+			return input_error('Адрес набора ' + tag + ' должен начинаться с https:// и не содержать пробелов, кавычек, угловых скобок или обратной косой черты');
 
 		let kind = lc(trim('' + (entry?.kind || 'geosite')));
 		if (kind != 'geosite' && kind != 'geoip')
@@ -509,6 +509,8 @@ function parse_resolver(value, fallback, allow_local, label) {
 		path = substr(rest, slash);
 		rest = substr(rest, 0, slash);
 	}
+	if (path && (!match(path, /^[!-~]+$/) || match(path, /[[:cntrl:][:space:]<>"'\\]/)))
+		return input_error(label + ': недопустимые символы в пути DoH. Используйте URL-кодирование');
 	if (path == '/')
 		path = '';
 	if (path != '' && scheme != 'https')
