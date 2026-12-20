@@ -262,3 +262,60 @@ test('a later successful operation clears only older Xray rollback warnings', { 
 printf('%J', map(${JSON.stringify(logs)}, function(log) { return geodata_rollback(log); }));`);
 	assert.deepEqual(result, [true, false, true]);
 });
+
+test('temporary fetch Xray must own the socket, credentials stay private and are removed', { skip: !hasFs }, t => {
+	const dir = mkdtempSync(join(tmpdir(), 'zarap-helper-'));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const source = liftMany(readBackend(), ['result_error', 'fetch_assets']);
+	const results = runUcodeJson(ucode, `
+import { mkdir, unlink, writefile, open, chmod, stat, rename, access } from 'fs';
+const PREVIEW_DIR = ${JSON.stringify(dir)};
+${liftConstants(readBackend(), ['const FETCH_CONFIG_TMP', 'const FETCH_SOCKS_PORT'])}
+let mode, started, downloaded, killed, permissions;
+function lstat(path) { let info = stat(path); info.uid = 0; return info; }
+function is_domain() { return false; }
+function outbound_json() { return { secret: 'private' }; }
+function dat_limit() { return 100; }
+function capture(cmd) {
+	if (index(cmd, '/usr/bin/xray') == 0) {
+		started = true;
+		permissions = stat(FETCH_CONFIG_TMP).mode & 0777;
+		return { code:0, output:'12' };
+	}
+	if (!started && mode != 'busy') return { code:0, output:'' };
+	return { code:0, output:'users:(("xray",pid=' + (mode == 'ok' ? '12' : '123') + ',fd=7))' };
+}
+function system(cmd) {
+	if (cmd[0] == '/bin/kill') killed = cmd[1];
+	if (cmd[0] == '/usr/bin/curl') {
+		if (access(FETCH_CONFIG_TMP)) die('credentials left on disk');
+		if (cmd[index(cmd, '--proto-redir')+1] != '=https' || cmd[index(cmd, '--max-redirs')+1] != '5') die('redirects');
+		downloaded = true;
+		writefile(cmd[length(cmd)-2], 'ok');
+	}
+	return 0;
+}
+${source}
+let runs = [];
+for (let which in ['busy', 'other', 'ok']) {
+	mode = which; started = false; downloaded = false; killed = ''; permissions = 0;
+	let result = fetch_assets([{file:'a.dat',url:'https://example.test/a'}], [{tag:'out_1'}], 'out_1', 'local', true, null, true);
+	push(runs, [result.ok, started, downloaded, killed, permissions, !!access(FETCH_CONFIG_TMP)]);
+}
+printf('%J', runs);`);
+	assert.deepEqual(results, [
+		[false, false, false, '', 0, false],
+		[false, true, false, '12', 0o600, false],
+		[true, true, true, '12', 0o600, false]
+	]);
+});
+
+test('short Reality IDs are masked in context without damaging addresses and timestamps', { skip: !ucode }, () => {
+	const text = '2026-01-01 01:01:01 10.1.0.101 table sid=01 shortId: ab short_id=01 "short_id":"01"';
+	const result = runUcodeJson(ucode, `
+function saved_outbounds() { return [{short_id:'01'}, {short_id:'ab'}]; }
+function capture() { return {output:${JSON.stringify(text)}}; }
+${liftMany(readBackend(), ['logs'])}
+printf('%J', logs());`);
+	assert.equal(result.logs, '2026-01-01 01:01:01 10.1.0.101 table sid=[скрыто] shortId=[скрыто] short_id=[скрыто] "секрет":"[скрыто]"');
+});

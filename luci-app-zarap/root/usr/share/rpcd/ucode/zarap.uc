@@ -2,7 +2,7 @@
 
 'use strict';
 
-import { access, chmod, lsdir, mkdir, open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
+import { access, chmod, lsdir, lstat, mkdir, open, popen, readfile, rename, stat, unlink, writefile } from 'fs';
 import { urldecode, urldecode_params } from 'luci.http';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
@@ -15,7 +15,7 @@ const ASSETS_DIR = '/etc/zarap/assets';
 const PREVIEW_DIR = '/var/run/zarap-preview';
 const ASSETS_BACKUP_DIR = '/etc/zarap/.assets.bak';
 const CONFIG_TMP = '/etc/zarap/.xray.tmp.json';
-const FETCH_CONFIG_TMP = '/tmp/zarap-fetch-xray.json';
+const FETCH_CONFIG_TMP = PREVIEW_DIR + '/.fetch-xray.json';
 const FETCH_SOCKS_PORT = 17893;
 const NFT_CONFIG = '/etc/nftables.d/90-zarap.nft';
 const NFT_TMP = '/etc/nftables.d/.90-zarap.nft.tmp';
@@ -1316,7 +1316,7 @@ function direct_networks() {
 		let lan = ubus.call('network.interface.lan', 'status') || {};
 		for (let item in (lan['ipv4-address'] || [])) {
 			let cidr = network_v4(item?.address || '', int(item?.mask));
-			if (cidr && !v4_covered(cidr + '/' + int(item?.mask), v4))
+			if (cidr && !v4_covered(cidr, v4))
 				push(v4, cidr);
 		}
 		// Only a global unicast prefix adds anything: unique-local, link-local
@@ -2502,9 +2502,27 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created, prev
 				};
 			}
 		}
-		if (writefile(FETCH_CONFIG_TMP, sprintf('%J', helper_config) + '\n') == null)
-			return result_error('Не удалось создать временный конфиг xray для загрузки списков', '', 'startup_error');
-		chmod(FETCH_CONFIG_TMP, 0600);
+		let sockets = '/usr/sbin/ss -H -lntp sport = :' + FETCH_SOCKS_PORT;
+		let before = capture(sockets);
+		if (before.code != 0 || before.output)
+			return result_error('Не удалось подтвердить, что порт временного SOCKS свободен: ' + FETCH_SOCKS_PORT);
+
+		// The config contains credentials. Never open an existing file or
+		// publish it with default permissions, even for the first write.
+		mkdir(PREVIEW_DIR, 0700);
+		let directory = lstat(PREVIEW_DIR);
+		if (directory?.type != 'directory' || directory.uid != 0 || !chmod(PREVIEW_DIR, 0700))
+			return result_error('Недоступен закрытый каталог для временного конфига Xray');
+		unlink(FETCH_CONFIG_TMP);
+		let file = open(FETCH_CONFIG_TMP, 'wx', 0600);
+		if (!file)
+			return result_error('Не удалось создать временный конфиг Xray для загрузки списков', '', 'startup_error');
+		let content = sprintf('%J', helper_config) + '\n';
+		let written = file.write(content);
+		if (!file.close() || written != length(content)) {
+			unlink(FETCH_CONFIG_TMP);
+			return result_error('Не удалось записать временный конфиг Xray', '', 'startup_error');
+		}
 
 		let started = capture('/usr/bin/xray run -c ' + FETCH_CONFIG_TMP + ' </dev/null >/dev/null 2>&1 & echo $!');
 		helper_pid = trim(started.output || '');
@@ -2514,16 +2532,16 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created, prev
 		}
 		let ready = false;
 		for (let waited = 0; waited < 4; waited++) {
-			let socks = capture('/usr/sbin/ss -H -lntp sport = :' + FETCH_SOCKS_PORT).output;
-			if (socks && index(lc(socks), 'xray') >= 0) {
+			let socks = capture(sockets);
+			if (socks.code == 0 && index(socks.output, '"xray",pid=' + helper_pid + ',') >= 0) {
 				ready = true;
 				break;
 			}
 			system(['/bin/sleep', '1']);
 		}
+		unlink(FETCH_CONFIG_TMP);
 		if (!ready) {
 			system(['/bin/kill', helper_pid]);
-			unlink(FETCH_CONFIG_TMP);
 			return result_error('Временный xray для загрузки списков не открыл локальный SOCKS-порт', '', 'startup_error');
 		}
 		proxy_url = 'socks5h://127.0.0.1:' + FETCH_SOCKS_PORT;
@@ -2533,7 +2551,8 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created, prev
 	for (let asset in pending) {
 		let tmp = dir + '/.' + asset.file + '.tmp';
 		unlink(tmp);
-		let cmd = ['/usr/bin/curl', '-fsSL', '--proto', '=https', '--globoff', '--connect-timeout', '15', '--max-time', '90'];
+		let cmd = ['/usr/bin/curl', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+			'--max-redirs', '5', '--globoff', '--connect-timeout', '15', '--max-time', '90'];
 		let limit = dat_limit(preview);
 		if (!limit) {
 			failed_msg = 'Недостаточно места на /overlay для загрузки файла .dat';
@@ -2566,10 +2585,8 @@ function fetch_assets(assets, outbounds, detour, bootstrap, force, created, prev
 			push(created, asset.file);
 	}
 
-	if (helper_pid) {
+	if (helper_pid)
 		system(['/bin/kill', helper_pid]);
-		unlink(FETCH_CONFIG_TMP);
-	}
 	if (failed_msg)
 		return result_error(failed_msg, '', 'startup_error');
 	return { ok: true, downloaded: length(pending) };
@@ -2769,7 +2786,7 @@ function rollback(backups) {
 			push(restored_guarded, restored_addresses[mac]);
 	let resynced = sync_live_sets(restored_guarded);
 	if (!resynced.ok) {
-		system('/usr/bin/logger -t zarap "nft sync failed during rollback: ' + replace(resynced.output, /"/g, "'") + '"');
+		system(['/usr/bin/logger', '-t', 'zarap', 'nft sync failed during rollback: ' + resynced.output]);
 		ok = false;
 	}
 	if (system(['/etc/init.d/dnsmasq', 'restart']) != 0) ok = false;
@@ -3471,7 +3488,7 @@ function logs() {
 	let secrets = [];
 	for (let outbound in saved_outbounds())
 		for (let key in ['uuid', 'public_key', 'short_id'])
-			if (outbound[key])
+			if (outbound[key] && (key != 'short_id' || length(outbound[key]) >= 8))
 				push(secrets, outbound[key]);
 	let output = capture('/sbin/logread -e zarap -e xray').output;
 	let lines = split(output, '\n');
@@ -3485,6 +3502,8 @@ function logs() {
 	output = replace(output, /vless:\/\/[^ \t\r\n"'<>]+/g, 'vless://[скрыто]');
 	output = replace(output, /[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[1-5][0-9A-Fa-f]{3}-[89ABab][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}/g, '[скрыто]');
 	output = replace(output, /"(public_key|private_key|short_id|publicKey|privateKey|shortId)"[ \t]*:[ \t]*"[^"]*"/g, '"секрет":"[скрыто]"');
+	// Short Reality IDs like 01 also occur in timestamps and IP addresses.
+	output = replace(output, /(^|[^a-z0-9_])(sid|short[_ -]?id)[ \t]*[=:][ \t]*["']?[0-9a-f]+["']?/gi, '$1$2=[скрыто]');
 	return { ok: true, logs: output };
 }
 
