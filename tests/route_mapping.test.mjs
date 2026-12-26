@@ -106,11 +106,12 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 	test('outbound carries the reality fields and domainStrategy for domain servers', () => {
 		const outbound = generate([OUT_1], [], 'direct').outbounds[0];
 		assert.equal(outbound.protocol, 'vless');
-		assert.equal(outbound.settings.vnext[0].address, 'nl.example.test');
-		assert.equal(outbound.settings.vnext[0].port, 443);
-		assert.equal(outbound.settings.vnext[0].users[0].id, OUT_1.uuid);
-		assert.equal(outbound.settings.vnext[0].users[0].encryption, 'none');
-		assert.equal(outbound.settings.vnext[0].users[0].flow, 'xtls-rprx-vision');
+		assert.equal('vnext' in outbound.settings, false);
+		assert.equal(outbound.settings.address, 'nl.example.test');
+		assert.equal(outbound.settings.port, 443);
+		assert.equal(outbound.settings.id, OUT_1.uuid);
+		assert.equal(outbound.settings.encryption, 'none');
+		assert.equal(outbound.settings.flow, 'xtls-rprx-vision');
 		assert.equal(outbound.streamSettings.network, 'tcp');
 		assert.equal(outbound.streamSettings.security, 'reality');
 		assert.equal(outbound.streamSettings.realitySettings.serverName, 'cdn.example.test');
@@ -124,7 +125,7 @@ describe('route_mapping', { skip: !ucode && 'no ucode interpreter available' }, 
 
 	test('empty flow and short_id are omitted', () => {
 		const outbound = generate([OUT_2], [], 'direct').outbounds[0];
-		assert.equal('flow' in outbound.settings.vnext[0].users[0], false);
+		assert.equal('flow' in outbound.settings, false);
 		assert.equal('shortId' in outbound.streamSettings.realitySettings, false);
 	});
 

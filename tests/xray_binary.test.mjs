@@ -194,7 +194,13 @@ describe('xray_binary_validation', {
 			const output = `${done.stdout || ''}\n${done.stderr || ''}`;
 			assert.equal(done.status, 0, output);
 			assert.match(output, /Configuration OK/);
-			assert.equal(output.toLowerCase().includes('deprecated'), false, `unexpected deprecation warning:\n${output}`);
+			// 26.12.22 deprecates blackhole, but 26.11.9 ignores freedom.firewall.
+			// Keep the blocking outbound on both versions until the old one is retired.
+			const warnings = output.split('\n').filter(line => /deprecated/i.test(line));
+			const knownBlackhole = /^Xray 26\.12\.22 /m.test(output) &&
+				config.outbounds.some(out => out.protocol === 'blackhole' && out.tag === 'block');
+			for (const warning of warnings)
+				assert.ok(knownBlackhole && warning.includes('This feature "blackhole" outbound is deprecated'), `unexpected deprecation warning:\n${output}`);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
