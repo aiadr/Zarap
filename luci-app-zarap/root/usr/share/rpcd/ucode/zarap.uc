@@ -729,12 +729,15 @@ function validate_rules(input, tags, declared) {
 }
 
 function outbound_json(outbound) {
-	let user = {
+	// Flat VLESS settings work on 26.11.9 and are required since 26.12.22.
+	let settings = {
+		address: outbound.server,
+		port: outbound.server_port,
 		id: outbound.uuid,
 		encryption: 'none'
 	};
 	if (outbound.flow)
-		user.flow = outbound.flow;
+		settings.flow = outbound.flow;
 
 	let reality = {
 		serverName: outbound.server_name,
@@ -757,13 +760,7 @@ function outbound_json(outbound) {
 	return {
 		tag: outbound.tag,
 		protocol: 'vless',
-		settings: {
-			vnext: [{
-				address: outbound.server,
-				port: outbound.server_port,
-				users: [user]
-			}]
-		},
+		settings: settings,
 		streamSettings: stream
 	};
 }

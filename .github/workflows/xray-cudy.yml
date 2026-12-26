@@ -35,6 +35,12 @@ jobs:
           sparse-checkout: net/xray-core
           path: feed
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: XTLS/Xray-core
+          ref: 676eaf66f8f05d4d558ee7a74b4736623d3feeb9
+          path: previous
+          persist-credentials: false
       - name: Build ucode with the OpenWrt UCI module
         run: |
           sudo apt-get update
@@ -71,12 +77,17 @@ jobs:
           go build "${flags[@]}" -o "$RUNNER_TEMP/xray-host" ./main
           "$RUNNER_TEMP/xray-host" version | grep -F 'Xray 26.12.22 '
           git diff --exit-code -- go.mod go.sum
+          cd ../previous
+          go build -mod=readonly -trimpath -buildvcs=false -ldflags '-s -w' -o "$RUNNER_TEMP/xray-previous" ./main
+          "$RUNNER_TEMP/xray-previous" version | grep -F 'Xray 26.11.9 '
       - name: Validate generated Zarap configs against this version of Xray
         env:
           UCODE_BIN: /tmp/ucode/build/ucode
           REQUIRE_UCI: '1'
           LD_LIBRARY_PATH: /tmp/openwrt/lib
-        run: XRAY_BIN="$RUNNER_TEMP/xray-host" node --test tests/*.test.mjs
+        run: |
+          XRAY_BIN="$RUNNER_TEMP/xray-previous" node --test tests/xray_binary.test.mjs
+          XRAY_BIN="$RUNNER_TEMP/xray-host" node --test tests/*.test.mjs
       - name: Package with the Filogic SDK and the OpenWrt xray-core install recipe
         run: |
           sdk=openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
@@ -96,10 +107,14 @@ jobs:
           sed -i '/^define Package\/xray\/template/i define Build/Prepare\n\t$(INSTALL_DIR) $(PKG_BUILD_DIR)\nendef\ndefine Build/Configure\nendef\ndefine Build/Compile\nendef\n' Makefile
           cd "$RUNNER_TEMP/sdk"
           cp "$RUNNER_TEMP/xray-arm64" .
-          sed -n '/^src-git.* base /p' feeds.conf.default | sed 's@https://git.openwrt.org/openwrt/@https://github.com/openwrt/@' > feeds.conf
+          cp -a "$GITHUB_WORKSPACE/luci-app-zarap" "$RUNNER_TEMP/localfeed/"
+          sed -i -e 's/^PKG_VERSION:=.*/PKG_VERSION:=2026.12.26_rc1/' -e 's/^PKG_RELEASE:=.*/PKG_RELEASE:=1/' "$RUNNER_TEMP/localfeed/luci-app-zarap/Makefile"
+          sed -e 's,https://git.openwrt.org/feed/,https://github.com/openwrt/,' \
+              -e 's,https://git.openwrt.org/openwrt/,https://github.com/openwrt/,' \
+              -e 's,https://git.openwrt.org/project/,https://github.com/openwrt/,' feeds.conf.default > feeds.conf
           echo "src-link localbuild $RUNNER_TEMP/localfeed" >> feeds.conf
-          ./scripts/feeds update -a
-          ./scripts/feeds install -p localbuild -f xray-core
+          ./scripts/feeds update base packages luci localbuild
+          ./scripts/feeds install -p localbuild -f xray-core luci-app-zarap
           make defconfig
           grep -Fx 'CONFIG_TARGET_ARCH_PACKAGES="aarch64_cortex-a53"' .config
           pkg=xray-core-26.12.22-r1.apk
@@ -116,11 +131,18 @@ jobs:
           qemu-aarch64 unpack/usr/bin/xray run -test -config smoke.json
           stat -c 'Installed binary size %s bytes' unpack/usr/bin/xray
           cp "$target" "$GITHUB_WORKSPACE/dist/"
+          luci=luci-app-zarap-2026.12.26_rc1-r1.apk
+          ztarget="$PWD/bin/packages/aarch64_cortex-a53/localbuild/$luci"
+          make -r -C package/feeds/localbuild/luci-app-zarap TOPDIR="$PWD" DEVELOPER=1 "$ztarget" V=s
+          mkdir unpack-zarap
+          staging_dir/host/bin/apk extract --allow-untrusted --destination "$PWD/unpack-zarap" "$ztarget"
+          cmp unpack-zarap/usr/share/rpcd/ucode/zarap.uc "$GITHUB_WORKSPACE/luci-app-zarap/root/usr/share/rpcd/ucode/zarap.uc"
+          cp "$ztarget" "$GITHUB_WORKSPACE/dist/"
           cd "$GITHUB_WORKSPACE/dist"
-          sha256sum "$pkg" | tee SHA256SUMS
+          sha256sum "$pkg" "$luci" | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: xray-core-26.12.22-r1-aarch64_cortex-a53
+          name: zarap-and-xray-26.12.22-cudy-tr3000
           path: dist/
           if-no-files-found: error
           retention-days: 14
