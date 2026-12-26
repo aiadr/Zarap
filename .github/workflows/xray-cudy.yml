@@ -1,0 +1,126 @@
+name: Xray 26.12.22 for OpenWrt 25.12.6 Filogic
+on:
+  push:
+    branches: ['build/xray-26.12.22-cudy-tr3000']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - uses: actions/checkout@v4
+        with:
+          repository: XTLS/Xray-core
+          ref: cb0b20ee851d7fd68a903756b0c6ae3cd6486349
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: openwrt/packages
+          ref: a0cb4f45d9500ed4238602aa0c1fa60895a3314a
+          sparse-checkout: net/xray-core
+          path: feed
+          persist-credentials: false
+      - name: Build ucode with the OpenWrt UCI module
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libjson-c-dev nftables qemu-user zstd build-essential gawk gettext libncurses-dev file rsync unzip libelf-dev flex bison
+          git clone https://github.com/openwrt/libubox.git /tmp/libubox
+          git -C /tmp/libubox checkout 859f7dc923ed3bc9c4f33f8acbd4487fcf1d0bf7
+          git clone https://github.com/openwrt/uci.git /tmp/uci
+          git -C /tmp/uci checkout 74f6277aabffc943d026f406df57c22595134c42
+          export CMAKE_PREFIX_PATH=/tmp/openwrt
+          for project in /tmp/libubox /tmp/uci; do
+            cmake -S "$project" -B "$project/build" -DCMAKE_INSTALL_PREFIX=/tmp/openwrt -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF
+            cmake --build "$project/build" --parallel
+            cmake --install "$project/build"
+          done
+          git clone https://github.com/jow-/ucode.git /tmp/ucode
+          git -C /tmp/ucode checkout 81205a25437a83e3b9e1eb55ac169be84453d53b
+          cmake -S /tmp/ucode -B /tmp/ucode/build \
+            -DUCI_SUPPORT=ON -DUBUS_SUPPORT=OFF -DULOOP_SUPPORT=OFF \
+            -DLIB_SEARCH_PATH='/tmp/ucode/build/*.so' \
+            -DRTNL_SUPPORT=OFF -DNL80211_SUPPORT=OFF
+          cmake --build /tmp/ucode/build --parallel
+
+      - name: Build static Xray from the pinned release for ARM64 and the test host
+        working-directory: upstream
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: |
+          go version
+          go mod download
+          go mod verify
+          flags=(-mod=readonly -trimpath -buildvcs=false -ldflags '-s -w -X github.com/xtls/xray-core/core.build=OpenWrt-cb0b20e')
+          GOOS=linux GOARCH=arm64 GOARM64=v8.0 go build "${flags[@]}" -o "$RUNNER_TEMP/xray-arm64" ./main
+          go build "${flags[@]}" -o "$RUNNER_TEMP/xray-host" ./main
+          "$RUNNER_TEMP/xray-host" version | grep -F 'Xray 26.12.22 '
+          git diff --exit-code -- go.mod go.sum
+      - name: Validate generated Zarap configs against this version of Xray
+        env:
+          UCODE_BIN: /tmp/ucode/build/ucode
+          REQUIRE_UCI: '1'
+          LD_LIBRARY_PATH: /tmp/openwrt/lib
+        run: XRAY_BIN="$RUNNER_TEMP/xray-host" node --test tests/*.test.mjs
+      - name: Package with the Filogic SDK and the OpenWrt xray-core install recipe
+        run: |
+          sdk=openwrt-sdk-25.12.6-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          curl --retry 4 -fsSL "https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/$sdk" -o "$RUNNER_TEMP/$sdk"
+          echo "1c04ac47bdfc361d6aab299eb520d570e368013dedcb8d29cf39dc7168ae642e  $RUNNER_TEMP/$sdk" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/sdk" dist
+          tar -xf "$RUNNER_TEMP/$sdk" -C "$RUNNER_TEMP/sdk" --strip-components=1 --no-same-owner
+          cd "$RUNNER_TEMP/sdk"
+          mkdir -p "$RUNNER_TEMP/localfeed"
+          cp -a "$GITHUB_WORKSPACE/feed/net/xray-core" "$RUNNER_TEMP/localfeed/"
+          cd "$RUNNER_TEMP/localfeed/xray-core"
+          # The Go toolchain built both binaries above. Preserve init scripts, UCI, conffiles and runtime dependencies.
+          sed -i -e 's/^PKG_VERSION:=.*/PKG_VERSION:=26.12.22/' -e 's/^PKG_RELEASE:=.*/PKG_RELEASE:=1/' \
+            -e '/^PKG_SOURCE/d' -e '/^PKG_HASH/d' -e '/^PKG_BUILD_DEPENDS/d' \
+            -e '/^GO_PKG:=/,/^$/d' -e '/golang-package.mk/d' -e 's/$(GO_ARCH_DEPENDS) //g' \
+            -e '/GoPackage\/Package\/Install\/Bin/d' -e 's|$(PKG_INSTALL_DIR)/usr/bin/main|$(TOPDIR)/xray-arm64|' Makefile
+          sed -i '/^define Package\/xray\/template/i define Build/Prepare\n\t$(INSTALL_DIR) $(PKG_BUILD_DIR)\nendef\ndefine Build/Configure\nendef\ndefine Build/Compile\nendef\n' Makefile
+          cd "$RUNNER_TEMP/sdk"
+          cp "$RUNNER_TEMP/xray-arm64" .
+          sed -n '/^src-git.* base /p' feeds.conf.default | sed 's@https://git.openwrt.org/openwrt/@https://github.com/openwrt/@' > feeds.conf
+          echo "src-link localbuild $RUNNER_TEMP/localfeed" >> feeds.conf
+          ./scripts/feeds update -a
+          ./scripts/feeds install -p localbuild -f xray-core
+          make defconfig
+          grep -Fx 'CONFIG_TARGET_ARCH_PACKAGES="aarch64_cortex-a53"' .config
+          pkg=xray-core-26.12.22-r1.apk
+          target="$PWD/bin/packages/aarch64_cortex-a53/localbuild/$pkg"
+          make -r -C package/feeds/localbuild/xray-core TOPDIR="$PWD" DEVELOPER=1 "$target" V=s
+          mkdir unpack
+          staging_dir/host/bin/apk extract --allow-untrusted --destination "$PWD/unpack" "$target"
+          test -x unpack/etc/init.d/xray
+          test -s unpack/etc/config/xray
+          test -s unpack/etc/xray/config.json.example
+          readelf -h unpack/usr/bin/xray | grep 'Machine:.*AArch64'
+          qemu-aarch64 unpack/usr/bin/xray version | grep -F 'Xray 26.12.22 '
+          echo '{"inbounds":[{"protocol":"dokodemo-door","port":7893,"settings":{"network":"tcp,udp","followRedirect":true},"streamSettings":{"sockopt":{"tproxy":"tproxy"}},"sniffing":{"enabled":true,"destOverride":["tls","http","quic"],"routeOnly":true}}],"outbounds":[{"protocol":"freedom","tag":"direct"}]}' > smoke.json
+          qemu-aarch64 unpack/usr/bin/xray run -test -config smoke.json
+          stat -c 'Installed binary size %s bytes' unpack/usr/bin/xray
+          cp "$target" "$GITHUB_WORKSPACE/dist/"
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum "$pkg" | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xray-core-26.12.22-r1-aarch64_cortex-a53
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
