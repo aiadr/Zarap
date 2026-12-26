@@ -96,24 +96,24 @@ jobs:
       - name: Check nftables syntax
         run: sudo nft -c -f tests/nftables.conf
 
-      - name: Install Xray-core 26.11.9 for config validation
-        run: |
-          mkdir -p /tmp/xray
-          curl -fsSL -o /tmp/xray/Xray-linux-64.zip \
-            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
-          unzip -o /tmp/xray/Xray-linux-64.zip xray -d /tmp/xray
-          chmod +x /tmp/xray/xray
-          /tmp/xray/xray version
-
-      # Needs the interpreter and xray binary above, so it runs after the syntax check
-      # rather than with the other contract tests.
-      - name: Check what needs ucode and xray
+      - name: Validate Zarap with both VLESS configuration parsers
         env:
           UCODE_BIN: /tmp/ucode/build/ucode
           REQUIRE_UCI: '1'
           LD_LIBRARY_PATH: /tmp/openwrt/lib
-          XRAY_BIN: /tmp/xray/xray
-        run: node --test tests/*.test.mjs
+        run: |
+          for version in 26.11.9 26.12.22; do
+            echo "::group::Xray $version"
+            dir="$RUNNER_TEMP/xray-$version"
+            mkdir -p "$dir"
+            curl --retry 3 -fsSL -o "$dir/xray.zip" \
+              "https://github.com/XTLS/Xray-core/releases/download/v$version/Xray-linux-64.zip"
+            unzip -o "$dir/xray.zip" xray -d "$dir"
+            chmod +x "$dir/xray"
+            "$dir/xray" version | grep -F "Xray $version "
+            XRAY_BIN="$dir/xray" node --test tests/*.test.mjs
+            echo "::endgroup::"
+          done
 
   package:
     runs-on: ubuntu-latest
